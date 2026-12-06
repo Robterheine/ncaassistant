@@ -8987,7 +8987,7 @@ check("AUD2-24", "F2-24: Updated example datasets use '<0.5' BLQ tail strings in
   method = "Inspect data/example_be_parallel.csv, data/example_be_replicate_2x2x4.csv and data/example_adnca.csv",
   expected = "Parallel and 2x2x4 examples contain '<0.5' tail entries (no pre-clamped 0.4), and example_adnca.csv has PCLLOQ = 0.1")
 
-check("AUD2-25", "F2-25: NonCompart >= 0.8.5 steady-state shim matches NonCompart 0.8.0 SS = TRUE bit-for-bit, and install_and_run.R supports --check-only",
+check("AUD2-25", "F2-25: NonCompart >= 0.8.5 steady-state shim matches NonCompart 0.8.0 SS = TRUE bit-for-bit, install_and_run.R supports --check-only, and R string literals stay within OS path limits",
   tryCatch({
     t_ss <- c(0, 1, 2, 4, 8, 12); c_ss <- c(4.2, 18.5, 15.1, 9.8, 5.6, 4.1)
     st_ss <- list(admin_route = "extravascular", dose = 200, dose_unit = "mg", time_unit = "h",
@@ -8999,13 +8999,35 @@ check("AUD2-25", "F2-25: NonCompart >= 0.8.5 steady-state shim matches NonCompar
     s_shimmed <- steady_state_parameters(.nc_ss_shim(s_raw, 200, "Extravascular", st_ss, 0),
                                          t_ss, c_ss, 12, lamz_rejected = FALSE, window = ctau_window(st_ss, 12))
     chk_out <- system2(file.path(R.home("bin"), "Rscript"), c("install_and_run.R", "--check-only"), stdout = TRUE, stderr = TRUE)
+    # RStudio / rsconnect resource discovery calls dir.exists(x) on single-line string literals;
+    # on macOS (PATH_MAX = 1024) and Windows, long single-line prose literals emit dir.exists() warnings
+    max_single_str <- 0L
+    walk_str <- function(x) {
+      if (is.character(x)) {
+        for (s in x) if (!is.na(s) && !grepl("\n", s, fixed = TRUE))
+          max_single_str <<- max(max_single_str, nchar(s, type = "bytes"))
+      } else if (is.call(x) || is.expression(x) || is.pairlist(x)) {
+        lx <- as.list(x)
+        for (i in seq_along(lx)) {
+          if (is.symbol(lx[[i]]) && !nzchar(as.character(lx[[i]]))) next
+          walk_str(lx[[i]])
+        }
+      }
+    }
+    for (rf in c("app.R", "install_and_run.R",
+                 list.files("R", "\\.R$", full.names = TRUE),
+                 list.files("converters", "\\.R$", full.names = TRUE),
+                 list.files("gxp", "\\.R$", full.names = TRUE))) {
+      walk_str(parse(rf, keep.source = FALSE))
+    }
     cols_cmp <- c("AUCTAU", "CAVG", "CMIN_SS", "CTAU_SS", "CLFO", "VZFO", "FLUCTP", "SWING")
     isTRUE(all.equal(r_direct[cols_cmp], s_shimmed[cols_cmp], tolerance = 1e-12)) &&
-      any(grepl("required packages are installed", chk_out, fixed = TRUE))
+      any(grepl("required packages are installed", chk_out, fixed = TRUE)) &&
+      max_single_str <= 250L
   }, error = function(e) FALSE),
   "URS-NCA-07, URS-GEN-01", critical = TRUE,
-  method = "Compare steady-state parameters via .nc_ss_shim(SS = FALSE) against run_single_nca(); execute Rscript install_and_run.R --check-only",
-  expected = "AUCTAU, CAVG, CMIN_SS, CTAU_SS, CLFO, VZFO, FLUCTP and SWING agree to 1e-12; --check-only exits cleanly")
+  method = "Compare steady-state parameters via .nc_ss_shim(SS = FALSE) against run_single_nca(); execute Rscript install_and_run.R --check-only; scan AST single-line string literals across app.R, R/, converters/ and gxp/",
+  expected = "AUCTAU, CAVG, CMIN_SS, CTAU_SS, CLFO, VZFO, FLUCTP and SWING agree to 1e-12; --check-only exits cleanly; all single-line string literals <= 250 bytes")
 
 end_section("AUD2")
 
