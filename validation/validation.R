@@ -37,9 +37,9 @@ if (length(missing) > 0) {
 }
 library(NonCompart); library(PowerTOST); library(nlme); library(digest)
 
-for (f in c("R/pipeline.R", "R/adnca_import.R", "R/utils.R", "R/cdisc_terms.R", "R/nca_helpers.R", "R/interlocks.R", "R/data_quality.R",
+for (f in c("R/utils.R", "R/pipeline.R", "R/adnca_import.R", "R/cdisc_terms.R", "R/nca_helpers.R", "R/interlocks.R", "R/data_quality.R",
            "R/export_record.R", "R/designs.R", "R/be_analysis.R", "R/be_scaled.R")) {
-  tryCatch(source(f, local = TRUE), error = function(e) NULL)
+  source(f, local = TRUE)
 }
 
 # auto_detect_columns() and the data preparation now live in R/pipeline.R, so
@@ -157,12 +157,17 @@ check("IQ-APP-02", "Packages the app loads are installed", length(app_pkgs_missi
 check("IQ-REL-01", "App files match the release manifest",
   tryCatch({
     m <- read.csv("validation/release_manifest.csv", stringsAsFactors = FALSE)
-    all(m$app_version == APP_VERSION) &&
+    actual_files <- c("app.R", sort(list.files("R", "\\.R$", full.names = TRUE)),
+                      sort(list.files("converters", "\\.R$", full.names = TRUE)),
+                      sort(list.files("cdisc", full.names = TRUE)),
+                      sort(list.files("www", full.names = TRUE, recursive = TRUE)),
+                      sort(list.files("gxp", "\\.R$", full.names = TRUE)))
+    all(m$app_version == APP_VERSION) && setequal(actual_files, m$file) && !anyDuplicated(m$file) &&
       all(vapply(seq_len(nrow(m)), function(i) file.exists(m$file[i]) &&
                    identical(digest(file = m$file[i], algo = "sha256"), m$sha256[i]), logical(1)))
   }, error = function(e) FALSE),
-  "URS-GEN-01, URS-GEN-08", method = "SHA-256 of app.R, R/, converters/, cdisc/ and www/ against validation/release_manifest.csv",
-  expected = "Every file matches the manifest of this version", critical = TRUE)
+  "URS-GEN-01, URS-GEN-08", method = "Two-way SHA-256 and file-set comparison of app.R, R/, converters/, cdisc/, www/ and gxp/ against validation/release_manifest.csv",
+  expected = "Every manifest file matches its SHA-256 and no unexpected files exist in app directories", critical = TRUE)
 # The packages make_release_files.R writes to the lockfile: the app's, the
 # validation-only replicateBE and those of controlled mode
 rel_pkgs <- c("NonCompart", "PowerTOST", "nlme", "digest", "openxlsx", "jsonlite", "readxl", "dplyr",
@@ -753,18 +758,41 @@ check("OQ-80", "Half-life recalc: correct adjusted lz",
 
 # OQ-81: Negative slope rejection
 check("OQ-81", "Half-life recalc: negative slope rejected",
-      { t<-c(0,0.5,1,2,4); c<-c(1,5,10,8,4); lz<-estimate_lambda_z(t,c,r2adj_threshold=0.0); if(is.na(lz$lambda_z)) TRUE else lz$lambda_z > 0 },
-      "URS-NCA-12", method="Ascending/peak data -> lz must be positive or NA", expected="Positive lz or NA (never negative)", critical=TRUE)
+      {
+        t <- c(0, 0.5, 1, 2, 4); c <- c(1, 5, 10, 8, 4)
+        lz <- estimate_lambda_z(t, c, r2adj_threshold = 0.0)
+        asc <- recalculate_lambda_z(c(0, 1, 2, 4), c(1, 3, 6, 12), 2:4)
+        flat <- recalculate_lambda_z(c(0, 1, 2, 4), c(1, 5, 5, 5), 2:4)
+        (if (is.na(lz$lambda_z)) TRUE else lz$lambda_z > 0) &&
+          is.null(asc$result) && !is.null(asc$error) &&
+          is.null(flat$result) && !is.null(flat$error)
+      },
+      "URS-NCA-12", method="recalculate_lambda_z on ascending and flat points; estimate_lambda_z on peak profile", expected="Ascending/flat manual fits rejected with error; automatic lz positive or NA", critical=TRUE)
 
 # OQ-82: 2-point R²adj = NA
 check("OQ-82", "Half-life recalc: 2-point R2adj = NA",
-      { t<-c(0,1,2,4,8); c<-c(0,10,8,4,1); lz<-estimate_lambda_z(t,c); if(lz$n_points==2) is.na(lz$r2adj) else TRUE },
-      "URS-NCA-12", method="If 2 points selected, R2adj must be NA not Inf", expected="R2adj=NA for 2 points", critical=TRUE)
+      {
+        r2 <- recalculate_lambda_z(c(0, 1, 2, 4, 8), c(0, 10, 8, 4, 1), 4:5)
+        !is.null(r2$result) && r2$result$n_points == 2L && is.na(r2$result$r2adj) &&
+          abs(r2$result$lambda_z - log(4) / 4) < 1e-9 && !is.null(r2$warning)
+      },
+      "URS-NCA-12", method="recalculate_lambda_z with 2 selected points (t = 4, 8; C = 4, 1)", expected="n_points = 2, R2adj = NA, lambda_z = ln(4)/4, 2-point warning emitted", critical=TRUE)
 
 # OQ-83: lz override logged in settings JSON
 check("OQ-83", "Override logged in settings JSON",
-      { overrides<-list(S1=list(lambda_z=0.1,r2adj=0.99,n_points=4,lambda_z_orig=0.11,r2adj_orig=0.95)); j<-jsonlite::toJSON(list(lz_overrides=overrides),auto_unbox=TRUE,pretty=TRUE); parsed<-jsonlite::fromJSON(j); !is.null(parsed$lz_overrides)&&!is.null(parsed$lz_overrides$S1$lambda_z) },
-      "URS-EXP-07", method="Create override list -> serialize to JSON -> parse back", expected="lz_overrides present with profile data", critical=TRUE)
+      tryCatch({
+        zf <- tempfile(fileext = ".zip"); td <- tempfile("oq83_"); dir.create(td)
+        ov <- list("1" = list(profile = "1", subject = "1", lambda_z = 0.1, r2adj = 0.99,
+                              n_points = 3L, time_used = c(4, 8, 12)))
+        r_ov <- suppressWarnings(run_nca(theoph, theoph_cm, theoph_settings, lz_overrides = ov))
+        create_analysis_record(zf, r_ov, theoph_settings, theoph_cm, "data/example_theoph.csv",
+                               "example_theoph.csv", lz_overrides = ov)
+        utils::unzip(zf, files = "analysis_settings.json", exdir = td)
+        parsed <- jsonlite::fromJSON(file.path(td, "analysis_settings.json"), simplifyVector = FALSE)
+        unlink(c(zf, td), recursive = TRUE)
+        !is.null(parsed$lz_overrides) && identical(as.numeric(unlist(parsed$lz_overrides[[1]]$time_used)), c(4, 8, 12))
+      }, error = function(e) FALSE),
+      "URS-EXP-07", method="create_analysis_record() with lz_overrides -> inspect analysis_settings.json", expected="lz_overrides written with exact time_used vector", critical=TRUE)
 
 # OQ-84: Reproducibility script applies overrides
 check("OQ-84", "Repro script contains override section",
@@ -900,8 +928,8 @@ check("EXP-DT-02", "Determinism: summary", { s1<-summarize_pk_params(theoph_resu
       "URS-EXP-01", method="Summary twice", expected="Identical", critical=TRUE)
 check("EXP-VR-01", "APP_VERSION queryable", nchar(APP_VERSION)>0&&APP_VERSION!="unknown",
       "URS-EXP-06", method="APP_VERSION from app.R", expected="Non-empty", critical=TRUE)
-check("EXP-VR-02", "APP_VERSION is 1.9.1", APP_VERSION=="1.9.1",
-      "URS-EXP-06", method="=='1.9.1'", expected="1.9.1", critical=FALSE)
+check("EXP-VR-02", "APP_VERSION is 2.0.0", APP_VERSION=="2.0.0",
+      "URS-EXP-06", method="=='2.0.0'", expected="2.0.0", critical=FALSE)
 check("EXP-VR-03", "Package versions", { v<-sapply(c("NonCompart","PowerTOST","nlme"),function(p)as.character(packageVersion(p))); all(nchar(v)>0) },
       "URS-EXP-06", method="packageVersion", expected="All return strings", critical=TRUE)
 check("EXP-SH-01", "SHA-256 computable", nchar(digest(file="validation/validation.R",algo="sha256"))==64,
@@ -2073,13 +2101,13 @@ check("REP-DES-01", "Planner design menus come from the registry",
   tryCatch({
     identical(names(planner_designs("abe")), c("2x2", "2x2x3", "2x3x3", "2x2x4", "parallel")) &&
       identical(names(planner_designs("abel")), c("2x2x3", "2x3x3", "2x2x4")) &&
-      identical(names(planner_designs("rsabe")), c("2x2x3", "2x3x3", "2x2x4")) &&
+      identical(names(planner_designs("rsabe")), c("2x3x3", "2x2x4")) &&
       identical(names(planner_designs("ntid")), "2x2x4") &&
       any(grepl("planner_designs(\"abe\")", readLines("R/mod_path_power.R", warn = FALSE), fixed = TRUE))
   }, error = function(e) FALSE),
   "URS-PWR-03", critical = TRUE,
   method = "planner_designs() per method; mod_path_power.R uses it",
-  expected = "same design sets as before, now from BE_DESIGNS")
+  expected = "ABE all 5 designs, ABEL 3 replicate designs, RSABE 2x3x3 and 2x2x4, NTID 2x2x4, all from BE_DESIGNS")
 check("REP-DES-02", "Every design the planner offers can be analysed, with the same name",
   tryCatch({
     planned <- BE_DESIGNS[BE_DESIGNS$plan_abe | BE_DESIGNS$plan_scaled | BE_DESIGNS$plan_ntid, ]
@@ -4990,7 +5018,7 @@ check("GXP-18", "Two account changes at the same moment both survive (one transa
       "URS-GXP-04", method = "two 'add' processes started together", expected = "both accounts in credentials and pwd_mngt")
 
 skip_manual("MAN-GXP-01", "Restore an archive on a clean machine",
-            "On a machine without the app: unzip app_release.zip from a manage_users.R archive, renv::restore(lockfile = 'renv.lock'), copy the archive to a writable folder, set NCA_GXP_DIR/KEY/ORG to it (with the users.sqlite of the installation), start the app",
+            "On a machine without the app: unzip app_release.zip from a manage_users.R archive, renv::restore(lockfile = 'validation/renv.lock'), copy the archive to a writable folder, set NCA_GXP_DIR/KEY/ORG to it (with the users.sqlite of the installation), start the app",
             "The app starts in controlled mode; the Records page lists the archived records; Verify chain reports the head in verification_report.txt",
             "URS-GXP-19")
 
@@ -5001,18 +5029,27 @@ gxp_session <- function(roles, user = "u1") {
   s$token <- "abcdef0123456789"; s
 }
 # A controlled directory with a user store holding one account
+.gxp_ctl_users_tpl <- NULL
 gxp_ctl <- function(name) {
   d <- file.path(gxp_tmp, name); dir.create(d); gxp_set(d)
   gxp_env$audit_init(file.path(d, "audit.sqlite"), user = "owner", org = "Validation Org")
-  gxp_env$gxp_store_init(file.path(d, "users.sqlite"), "validation-key")
-  gxp_env$gxp_store_update(function(st) {
-    st$credentials <- rbind(st$credentials, data.frame(user = "u1", password = "Valid2026pass", start = as.character(Sys.Date()),
-      expire = NA_character_, admin = "FALSE", name = "U One", roles = "analyst", is_hashed_password = FALSE,
-      stringsAsFactors = FALSE)[, names(st$credentials)])
-    st$pwd_mngt <- rbind(st$pwd_mngt, data.frame(user = "u1", must_change = "FALSE", have_changed = "TRUE",
-      date_change = as.character(Sys.Date()), n_wrong_pwd = 0, stringsAsFactors = FALSE)[, names(st$pwd_mngt)])
-    st
-  })
+  if (is.null(.gxp_ctl_users_tpl) || !file.exists(.gxp_ctl_users_tpl)) {
+    tpl <- file.path(gxp_tmp, ".tpl_ctl_users.sqlite")
+    gxp_env$gxp_store_init(tpl, "validation-key")
+    file.copy(tpl, file.path(d, "users.sqlite"), overwrite = TRUE)
+    gxp_env$gxp_store_update(function(st) {
+      st$credentials <- rbind(st$credentials, data.frame(user = "u1", password = "Valid2026pass", start = as.character(Sys.Date()),
+        expire = NA_character_, admin = "FALSE", name = "U One", roles = "analyst", is_hashed_password = FALSE,
+        stringsAsFactors = FALSE)[, names(st$credentials)])
+      st$pwd_mngt <- rbind(st$pwd_mngt, data.frame(user = "u1", must_change = "FALSE", have_changed = "TRUE",
+        date_change = as.character(Sys.Date()), n_wrong_pwd = 0, stringsAsFactors = FALSE)[, names(st$pwd_mngt)])
+      st
+    })
+    file.copy(file.path(d, "users.sqlite"), tpl, overwrite = TRUE)
+    .gxp_ctl_users_tpl <<- tpl
+  } else {
+    file.copy(.gxp_ctl_users_tpl, file.path(d, "users.sqlite"), overwrite = TRUE)
+  }
   d
 }
 
@@ -5177,17 +5214,25 @@ skip_manual("MAN-GXP-10", "Fail closed in the app",
 if (gxp_ok) { suppressMessages({ library(shiny); library(bslib) })
   sys.source("R/gxp_sign.R", envir = gxp_env); sys.source("R/export_record.R", envir = gxp_env) }
 # A controlled directory with analyst ana, reviewer rev (also analyst) and inspector insp
+.gxp_team_users_tpl <- NULL
 gxp_team <- function(name) {
   d <- gxp_ctl(name)
-  gxp_env$gxp_store_update(function(st) {
-    add <- function(st, u, r) {
-      st$credentials <- rbind(st$credentials, data.frame(user = u, password = "Valid2026pass", start = as.character(Sys.Date()),
-        expire = NA_character_, admin = "FALSE", name = toupper(u), roles = r, is_hashed_password = FALSE,
-        stringsAsFactors = FALSE)[, names(st$credentials)])
-      st$pwd_mngt <- rbind(st$pwd_mngt, data.frame(user = u, must_change = "FALSE", have_changed = "TRUE",
-        date_change = as.character(Sys.Date()), n_wrong_pwd = 0, stringsAsFactors = FALSE)[, names(st$pwd_mngt)])
-      st }
-    add(add(add(st, "ana", "analyst"), "rev", "analyst;reviewer"), "insp", "inspector") })
+  if (is.null(.gxp_team_users_tpl) || !file.exists(.gxp_team_users_tpl)) {
+    gxp_env$gxp_store_update(function(st) {
+      add <- function(st, u, r) {
+        st$credentials <- rbind(st$credentials, data.frame(user = u, password = "Valid2026pass", start = as.character(Sys.Date()),
+          expire = NA_character_, admin = "FALSE", name = toupper(u), roles = r, is_hashed_password = FALSE,
+          stringsAsFactors = FALSE)[, names(st$credentials)])
+        st$pwd_mngt <- rbind(st$pwd_mngt, data.frame(user = u, must_change = "FALSE", have_changed = "TRUE",
+          date_change = as.character(Sys.Date()), n_wrong_pwd = 0, stringsAsFactors = FALSE)[, names(st$pwd_mngt)])
+        st }
+      add(add(add(st, "ana", "analyst"), "rev", "analyst;reviewer"), "insp", "inspector") })
+    tpl <- file.path(gxp_tmp, ".tpl_team_users.sqlite")
+    file.copy(file.path(d, "users.sqlite"), tpl, overwrite = TRUE)
+    .gxp_team_users_tpl <<- tpl
+  } else {
+    file.copy(.gxp_team_users_tpl, file.path(d, "users.sqlite"), overwrite = TRUE)
+  }
   # Their own passwords are in place: no change is due (the app reads that from the trail)
   for (u in c("ana", "rev", "insp")) gxp_env$audit_append("password_changed", object = u, user = u, role = "setup",
                                                          details = list(via = "validation setup"))
@@ -5403,7 +5448,7 @@ check("GXP-36", "Change password: refused without the right current password, wh
         grepl("incorrect", m$wrong) && grepl("different from the current", m$same) && grepl("At least 12", m$rule) &&
           grepl("two new passwords are different", m$differ) && grepl("locked", m$locked) &&
           !isTRUE(ck("ana", "Valid2026pass")$result) && isTRUE(ck("ana", "Better2026pass")$result) &&
-          pm$date_change[pm$user == "ana"] == as.character(Sys.Date()) && any(tr$event == "password_changed" & grepl("user menu", tr$details)) &&
+          pm$date_change[pm$user == "ana"] == gxp_env$gxp_utc_today() && any(tr$event == "password_changed" & grepl("user menu", tr$details)) &&
           any(tr$event == "password_change_failed")
       }, error = function(e) { gxp_unset(); FALSE }),
       "URS-GXP-03", method = "testServer around gxp_password_submit(): five refusals, then a valid change",
@@ -7553,47 +7598,51 @@ rsa_synth <- function(swr, pe_pct = 100, n = 24) {
   do.call(rbind, rows)
 }
 
-check("RSA-01", "rsabe_assess() equals the independent Python computation on 13 reference data sets (all steps of Appendix G)",
+check("RSA-01", "rsabe_assess() equals the independent Python computation on 12 estimable reference data sets and refuses empty-sequence rds30",
   tryCatch({
     ok <- TRUE
     for (i in seq_len(nrow(rsa_ref))) {
       r <- rsa_ref[i, ]; a <- rsa_run(rsa_be(r$dataset), rsa_design(r$dataset))
-      got <- c(a$n, a$pe, a$ci_lo, a$ci_hi, a$sWR, a$dfd, a$x, a$boundx, a$y, a$boundy, a$critbound)
-      exp <- c(r$n, r$pe, r$lcl, r$ucl, r$swr, r$dfd, r$x, r$boundx, r$y, r$boundy, r$critbound)
+      got <- c(a$n, a$nd, a$pe, a$ci_lo, a$ci_hi, a$sWR, a$dfd, a$x, a$boundx, a$y, a$boundy, a$critbound)
+      exp <- c(r$n, r$nd, r$pe, r$lcl, r$ucl, r$swr, r$dfd, r$x, r$boundx, r$y, r$boundy, r$critbound)
       ok <- ok && isTRUE(all.equal(got, exp, tolerance = 1e-9)) && a$seqs == r$m
     }
-    ok && nrow(rsa_ref) == 13
+    r30 <- rsa_run(rsa_be("rds30"), "2x3x3")
+    ok && nrow(rsa_ref) == 12 && !isTRUE(r30$ok) && grepl("every planned sequence", r30$reason, fixed = TRUE)
   }, error = function(e) FALSE),
   "URS-BE-14", critical = TRUE,
-  method = "13 replicateBE data sets (2x3x3, 2x2x4 and variants, some with missing periods) against Python numpy/scipy (versions in rsabe_reference.csv)",
-  expected = "N, point estimate, 90% limits, s_WR, df, x, boundx, y, boundy and the criterion bound equal to 9 significant figures")
+  method = "12 estimable replicateBE data sets against Python numpy/scipy (ilat and dlat separated per FDA Appendix G SAS PROC GLM) plus rds30 empty-sequence refusal",
+  expected = "N_I, N_D, point estimate, 90% limits, s_WR, dfd, x, boundx, y, boundy and criterion bound equal to 9 significant figures; rds30 refused")
 
 check("RSA-02", "rsabe_assess() equals a second independent implementation in R (explicit matrices), including on simulated unbalanced studies",
   tryCatch({
     ok <- TRUE
-    ind <- function(b, ord = FALSE) {
+    ind <- function(b, exp_s = length(unique(b$Sequence))) {
       z <- data.frame(subject = b$Subject, period = as.numeric(b$Period), sequence = b$Sequence,
                       treatment = ifelse(b$Treatment == "Test", "T", "R"), y = log(b$CMAX), stringsAsFactors = FALSE)
-      rsabe_independent(z)
+      rsabe_independent(z, expected_seqs = exp_s)
     }
     for (id in rsa_ref$dataset) {
       a <- rsa_run(rsa_be(id), rsa_design(id)); i <- ind(rsa_be(id))
-      ok <- ok && isTRUE(all.equal(c(a$n, a$pe, a$sWR, a$critbound, a$boundx, a$boundy),
-                                   unname(i[c("n", "pe", "swr", "critbound", "boundx", "boundy")]), tolerance = 1e-9))
+      ok <- ok && !is.null(i) &&
+        isTRUE(all.equal(c(a$n, a$nd, a$pe, a$sWR, a$critbound, a$boundx, a$boundy),
+                         unname(i[c("n", "nd", "pe", "swr", "critbound", "boundx", "boundy")]), tolerance = 1e-9))
     }
     set.seed(5)
-    for (k in 1:5) {   # unbalanced sequences and scattered missing periods
+    for (k in 1:5) {   # unbalanced sequences and scattered missing periods (including missing T only -> nd > n)
       b <- rsa_synth(0.25 + 0.1 * k, 90 + 3 * k, n = 24 + 2 * k)
       b$CMAX <- b$CMAX * exp(rnorm(nrow(b), 0, 0.15))
       b$CMAX[sample(nrow(b), 4)] <- NA
       b <- b[!(b$Sequence == "RTRT" & b$Subject %in% as.character(1:3)), ]
-      a <- rsa_run(b, "2x2x4"); i <- ind(b)
-      ok <- ok && isTRUE(all.equal(c(a$n, a$pe, a$critbound), unname(i[c("n", "pe", "critbound")]), tolerance = 1e-9))
+      a <- rsa_run(b, "2x2x4"); i <- ind(b, exp_s = 2L)
+      ok <- ok && !is.null(i) &&
+        isTRUE(all.equal(c(a$n, a$nd, a$pe, a$sWR, a$critbound),
+                         unname(i[c("n", "nd", "pe", "swr", "critbound")]), tolerance = 1e-9))
     }
     ok
   }, error = function(e) FALSE),
-  "URS-BE-14", critical = TRUE, method = "rsabe_independent() in validation/fixtures on the 13 data sets and 5 simulated studies with unequal sequences and missing values",
-  expected = "Equal to 9 significant figures")
+  "URS-BE-14", critical = TRUE, method = "rsabe_independent() in validation/fixtures on the 12 estimable data sets and 5 simulated studies with unequal sequences and missing values",
+  expected = "Equal to 9 significant figures across both ilat and dlat")
 
 check("RSA-03", "Consistency with the planner: the pass rate of the assessment equals PowerTOST::power.RSABE within Monte Carlo error",
   tryCatch({
@@ -8236,7 +8285,7 @@ check("AUD-10", "F-10: Replicate CV diagnostic table is not skipped when a zero 
       treatment = as.character(raw[[cm$treatment]][1]), period = as.character(raw[[cm$period]][1]),
       time = NA_real_, category = "vomiting", detail = "vomited", protocol_section = "",
       after_be = FALSE, created_utc = "2026-01-01 00:00:00", created_by = "qa", stringsAsFactors = FALSE))
-    ds <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1", exclusions = ex))
+    ds <- prepare_pk_dataset(raw, cm, list(lloq = 0.5, blq_rule = "rule1", exclusions = ex))
     pauc <- data.frame(start = 0, end = 1, cmax = FALSE, role = "pivotal", stringsAsFactors = FALSE)
     st <- list(admin_route = "extravascular", dose = 100, dose_unit = "mg", time_unit = "h",
                conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = FALSE,
@@ -8419,6 +8468,548 @@ check("AUD-17", "F-17: Data Guide pitfall 11 directs users to built-in Exclusion
 end_section("AUD")
 
 # =============================================================================
+# SECTION AUD2: Multi-perspective regulatory, statistical & code audit (v2.0.0)
+# =============================================================================
+start_section("AUD2")
+
+check("AUD2-01", "F2-01: Figure reproduction script is static and neutralizes code-injection payloads in labels and titles",
+  tryCatch({
+    s_viz <- generate_viz_script()
+    zf <- tempfile(fileext = ".zip"); td <- tempfile("aud2_01_"); dir.create(td)
+    f <- "data/example_be_crossover.csv"; raw_f <- read_pk_file(f); cm <- auto_detect_columns(names(raw_f))
+    cm <- cm[!vapply(cm, function(v) is.null(v) || is.na(v) || identical(v, ""), logical(1))]
+    p <- ggplot2::ggplot(raw_f, ggplot2::aes(x = .data[[cm$time]], y = .data[[cm$conc]], group = .data[[cm$subject]])) + ggplot2::geom_line()
+    marker <- file.path(td, "pwned.txt")
+    payload <- paste0('"; writeLines("X", "', gsub("\\\\", "/", marker), '"); "')
+    create_viz_record(zf, p, list(plot_type = "spaghetti", export_format = "png", dpi = 72,
+                                  x_label = payload, plot_title = "') + stop('RCE')", x_tick = "4); stop('RCE'"),
+                      cm, f, basename(f))
+    utils::unzip(zf, exdir = td)
+    rc_txt <- paste(readLines(file.path(td, "reproduction_check.txt"), warn = FALSE), collapse = "\n")
+    ok <- !file.exists(marker) && grepl("Result: FIGURE CREATED", rc_txt, fixed = TRUE) &&
+      grepl('jsonlite::fromJSON("figure_settings.json"', s_viz, fixed = TRUE) &&
+      !grepl("stop('RCE')", paste(readLines(file.path(td, "reproduce_figure.R"), warn = FALSE), collapse = "\n"), fixed = TRUE)
+    unlink(c(zf, td), recursive = TRUE)
+    ok
+  }, error = function(e) FALSE),
+  "URS-EXP-03, URS-VIZ-09", critical = TRUE,
+  method = "create_viz_record() with R injection payloads in x_label, plot_title and x_tick; execute reproduce_figure.R",
+  expected = "reproduce_figure.R contains zero interpolated user strings, creates the figure cleanly, and never executes payload code")
+
+check("AUD2-02", "F2-02: Reproduction scripts never install packages at runtime, run_reproduction_check() preserves working directory, and zip_record_dir() passes '--'",
+  tryCatch({
+    scripts <- paste(c(generate_nca_script(), generate_be_script(), generate_single_nca_script(), generate_viz_script()), collapse = "\n")
+    wd0 <- getwd()
+    zf <- tempfile(fileext = ".zip")
+    st1 <- list(admin_route = "extravascular", dose = 100, dose_unit = "mg", time_unit = "h",
+                conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = FALSE)
+    t1 <- c(0, 1, 2, 4, 8, 12); c1 <- c(0, 12, 10, 6, 2.5, 1.1)
+    r1 <- run_single_nca(t1, c1, st1)
+    create_single_analysis_record(zf, r1, st1, t1, c1)
+    wd1 <- getwd()
+    unlink(zf)
+    exp_src <- paste(readLines("R/export_record.R", warn = FALSE), collapse = "\n")
+    !grepl(paste0("install", ".packages("), scripts, fixed = TRUE) && identical(wd0, wd1) &&
+      grepl('c("-j", shQuote(abs_output), "--", shQuote(files_to_zip))', exp_src, fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-EXP-03, URS-EXP-04", critical = TRUE,
+  method = "Inspect all four script generators for runtime package installation; verify getwd() across create_single_analysis_record(); inspect zip_record_dir()",
+  expected = "Zero runtime package installations, parent working directory unchanged, and '--' option terminator present")
+
+check("AUD2-03", "F2-03: Analysis Records reproduce dose-normalised columns, metabolite mode, and unsorted/BLQ single-subject entries",
+  tryCatch({
+    th_f <- "data/example_theoph.csv"
+    th_raw <- read_pk_file(th_f)
+    th_cm <- list(subject = "Subject", time = "Time", conc = "conc")
+    th_res <- suppressWarnings(run_nca(th_raw, th_cm, theoph_settings))
+    # 1) Batch record with dose_normalised = TRUE
+    zf1 <- tempfile(fileext = ".zip"); td1 <- tempfile("aud2_03a_"); dir.create(td1)
+    st_dn <- modifyList(theoph_settings, list(dose_normalised = TRUE))
+    dn_res <- add_dose_normalized(as.data.frame(th_res), st_dn$dose)
+    create_analysis_record(zf1, dn_res, st_dn, th_cm, th_f, "example_theoph.csv", "rule1", 0)
+    utils::unzip(zf1, exdir = td1)
+    ok_dn <- any(grepl("^Result: MATCH", readLines(file.path(td1, "reproduction_check.txt"), warn = FALSE)))
+    # 2) Batch record with analyte_role = "metabolite"
+    zf2 <- tempfile(fileext = ".zip"); td2 <- tempfile("aud2_03b_"); dir.create(td2)
+    st_m <- modifyList(theoph_settings, list(analyte_role = "metabolite", dose = 0))
+    m_res <- suppressWarnings(run_nca(th_raw, th_cm, st_m))
+    create_analysis_record(zf2, m_res, st_m, th_cm, th_f, "example_theoph.csv", "rule1", 0)
+    utils::unzip(zf2, exdir = td2)
+    ok_m <- any(grepl("^Result: MATCH", readLines(file.path(td2, "reproduction_check.txt"), warn = FALSE)))
+    # 3) Single-subject record with unsorted times and BLQ-imputed flag + numeric Value & Unit in results.xlsx
+    zf3 <- tempfile(fileext = ".zip"); td3 <- tempfile("aud2_03c_"); dir.create(td3)
+    t_u <- c(8, 0, 2, 1, 4, 12); c_u <- c(2.0, 0, 9.5, 12.0, 5.1, 0.25)
+    blq_u <- c(FALSE, TRUE, FALSE, FALSE, FALSE, TRUE)
+    st_s <- list(admin_route = "extravascular", dose = 100, dose_unit = "mg", time_unit = "h",
+                 conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = FALSE)
+    r_s <- run_single_nca(t_u, c_u, st_s, is_blq = blq_u)
+    create_single_analysis_record(zf3, r_s, st_s, t_u, c_u, lloq = 0.5, blq_rule = "rule4", is_blq = blq_u)
+    utils::unzip(zf3, exdir = td3)
+    xl_s <- openxlsx::read.xlsx(file.path(td3, "results.xlsx"), sheet = "NCA_Parameters")
+    ok_s <- any(grepl("^Result: MATCH", readLines(file.path(td3, "reproduction_check.txt"), warn = FALSE))) &&
+      is.numeric(xl_s$Value) && "Unit" %in% names(xl_s) && any(nzchar(xl_s$Unit))
+    unlink(c(zf1, td1, zf2, td2, zf3, td3), recursive = TRUE)
+    ok_dn && ok_m && ok_s
+  }, error = function(e) FALSE),
+  "URS-EXP-01, URS-EXP-02, URS-EXP-07", critical = TRUE,
+  method = "Generate and verify three Analysis Records: dose_normalised = TRUE, analyte_role = 'metabolite', and unsorted + BLQ single-subject manual entry",
+  expected = "All three report Result: MATCH, and single-subject results.xlsx stores numeric Value and Unit")
+
+check("AUD2-04", "F2-04: Controlled-mode gxp_guard() enforces live active/unlocked analyst role on write events",
+  tryCatch({
+    gxp_team("aud2_04")
+    on.exit(gxp_unset(), add = TRUE)
+    s_ins <- gxp_session("inspector", "insp")
+    s_rev <- gxp_session("reviewer", "rev_only")
+    gxp_env$gxp_store_update(function(st) {
+      st$credentials <- rbind(st$credentials, data.frame(user = "rev_only", password = "Valid2026pass",
+        start = as.character(gxp_env$gxp_utc_today()), expire = NA_character_, admin = "FALSE", name = "Rev Only",
+        roles = "reviewer", is_hashed_password = FALSE, stringsAsFactors = FALSE)[, names(st$credentials)])
+      st$pwd_mngt <- rbind(st$pwd_mngt, data.frame(user = "rev_only", must_change = "FALSE",
+        have_changed = "TRUE", date_change = as.character(gxp_env$gxp_utc_today()), n_wrong_pwd = 0, stringsAsFactors = FALSE)[, names(st$pwd_mngt)])
+      st
+    })
+    gxp_env$audit_append("password_changed", object = "rev_only", user = "rev_only", role = "setup",
+                         details = list(via = "validation setup"))
+    s_ana <- gxp_session("analyst", "ana")
+    ok_ana <- gxp_env$gxp_guard("analysis_run", object = "ok_run", session = s_ana)
+    blk_ins <- !gxp_env$gxp_guard("analysis_run", object = "bad_ins", session = s_ins) &&
+      !gxp_env$gxp_guard("record_created", object = "bad_ins_rec", session = s_ins)
+    blk_rev <- !gxp_env$gxp_guard("data_loaded", object = "bad_rev", session = s_rev)
+    # Deactivate ana mid-session via expire < today -> immediately blocked
+    gxp_env$gxp_store_update(function(st) {
+      st$credentials$expire[st$credentials$user == "ana"] <- as.character(gxp_env$gxp_utc_today() - 1)
+      st
+    })
+    blk_deact <- !gxp_env$gxp_guard("analysis_run", object = "after_deact", session = s_ana)
+    gxp_unset()
+    ok_ana && blk_ins && blk_rev && blk_deact
+  }, error = function(e) { gxp_unset(); FALSE }),
+  "URS-GXP-02, URS-GXP-17", critical = TRUE,
+  method = "Call gxp_guard() on analyst write events with inspector-only, reviewer-only, active analyst, and mid-session deactivated analyst",
+  expected = "Active analyst allowed; inspector-only, reviewer-only, and deactivated analyst refused")
+
+check("AUD2-05", "F2-05: Atomic SQLite precheck prevents concurrent double-signing of the same Analysis Record",
+  tryCatch({
+    gxp_team("aud2_05")
+    on.exit(gxp_unset(), add = TRUE)
+    sha <- gxp_rec("ana", "analyst", "bbbbbbbb05", "rec_aud2_05")
+    # Session B opens approval modal while record is Awaiting review, then Session A commits record_signed first
+    testServer(gxp_as("rev", "analyst;reviewer"), {
+      gxp_pick(session, sha)
+      session$setInputs(gxp_rec_approve = 1)
+      gxp_env$audit_append("record_signed", object = "rec_aud2_05.zip", sha256 = sha,
+                           user = "rev", role = "analyst;reviewer",
+                           details = list(meaning = "review_approved", printed_name = "REV"))
+      session$setInputs(gxp_sign_user = "rev", gxp_sign_pwd = "Valid2026pass", gxp_sign_submit = 1)
+    })
+    tr <- gxp_env$audit_read()
+    v_ok <- gxp_env$audit_verify()$intact
+    gxp_unset()
+    sum(tr$event == "record_signed" & tr$sha256 %in% sha) == 1L && v_ok
+  }, error = function(e) { gxp_unset(); FALSE }),
+  "URS-GXP-07, URS-GXP-08", critical = TRUE,
+  method = "Simulate TOCTOU signing race: commit record_signed after modal open and submit second signature",
+  expected = "Exactly one record_signed entry committed and hash chain remains intact")
+
+check("AUD2-06", "F2-06: Five wrong password-change attempts lock the account, emit security_alert, and count toward gxp_is_locked()",
+  tryCatch({
+    gxp_team("aud2_06")
+    on.exit(gxp_unset(), add = TRUE)
+    mk_srv <- function() function(input, output, session) {
+      session$userData$gxp <- list(user = "ana", name = "ANA", roles = "analyst")
+      session$userData$gxp_failures <- 0L
+      observeEvent(input$go, gxp_env$gxp_password_submit(input, session))
+    }
+    testServer(mk_srv(), {
+      for (k in 1:3) session$setInputs(gxp_pwd_current = "Wrong2026pass", gxp_pwd_new = "Better2026pass",
+                                       gxp_pwd_repeat = "Better2026pass", go = k)
+    })
+    testServer(mk_srv(), {
+      for (k in 1:2) session$setInputs(gxp_pwd_current = "Wrong2026pass", gxp_pwd_new = "Better2026pass",
+                                       gxp_pwd_repeat = "Better2026pass", go = k)
+    })
+    st <- gxp_env$gxp_store_read()
+    tr <- gxp_env$audit_read()
+    locked <- gxp_env$gxp_is_locked("ana", st, tr)
+    alert <- any(tr$event == "security_alert" & tr$object %in% "ana" & grepl("account_locked", tr$details))
+    gxp_unset()
+    locked && alert && sum(tr$event == "password_change_failed") == 5L
+  }, error = function(e) { gxp_unset(); FALSE }),
+  "URS-GXP-03, URS-GXP-18", critical = TRUE,
+  method = "Submit 3 wrong current passwords in session 1 and 2 in session 2 via gxp_password_submit()",
+  expected = "5 password_change_failed entries, security_alert(account_locked) emitted, and gxp_is_locked('ana') is TRUE")
+
+check("AUD2-07", "F2-07: Trail CSV neutralizes formula injection, trail review snapshots head seq on modal open, and exceptions sort newest-first",
+  tryCatch({
+    gxp_team("aud2_07")
+    on.exit(gxp_unset(), add = TRUE)
+    gxp_env$audit_append("analysis_run", object = "=CMD|' /C calc'!A0", reason = "@SUM(1,2)", user = "ana", role = "analyst")
+    gxp_env$audit_append("login_failed", object = "ana", user = "ana", role = "unknown", details = list(why = "first"))
+    Sys.sleep(0.01)
+    gxp_env$audit_append("login_failed", object = "ana", user = "ana", role = "unknown", details = list(why = "second"))
+    csv_df <- NULL
+    testServer(gxp_as("rev", "analyst;reviewer"), {
+      csv_df <<- read.csv(output$gxp_trail_csv, comment.char = "#", stringsAsFactors = FALSE)
+    })
+    tr <- gxp_env$audit_read()
+    ex <- gxp_env$gxp_exceptions(tr, gxp_env$gxp_records(tr))
+    fl <- ex[["Failed and locked sign-ins, and security alerts"]]
+    sign_src <- paste(readLines("R/gxp_sign.R", warn = FALSE), collapse = "\n")
+    gxp_unset()
+    !is.null(csv_df) && any(startsWith(csv_df$object, "'=CMD")) && any(startsWith(csv_df$reason, "'@SUM")) &&
+      nrow(fl) >= 2L && fl$Seq[1] > fl$Seq[2] && grepl("session$userData$gxp_review_head <- h_open", sign_src, fixed = TRUE)
+  }, error = function(e) { gxp_unset(); FALSE }),
+  "URS-GXP-06, URS-GXP-14", critical = FALSE,
+  method = "Export audit trail CSV with '=' and '@' cell prefixes; inspect gxp_exceptions() ordering and gxp_review_head snapshot",
+  expected = "Leading formula characters prefixed with apostrophe, exceptions ordered newest-first, and gxp_review_head snapshotted on modal open")
+
+check("AUD2-08", "F2-08: sha256_values() matches manual_entry.csv bytes inside Single-Subject Analysis Records",
+  tryCatch({
+    t_v <- c(0, 1, 2, 4, 8); c_v <- c(0, 15.2, 11.4, 6.3, 1.9)
+    h_val <- sha256_values(t_v, c_v)
+    zf <- tempfile(fileext = ".zip"); td <- tempfile("aud2_08_"); dir.create(td)
+    st <- list(admin_route = "extravascular", dose = 100, dose_unit = "mg", time_unit = "h",
+               conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = FALSE)
+    create_single_analysis_record(zf, run_single_nca(t_v, c_v, st), st, t_v, c_v)
+    utils::unzip(zf, files = "manual_entry.csv", exdir = td)
+    h_csv <- digest::digest(file = file.path(td, "manual_entry.csv"), algo = "sha256")
+    unlink(c(zf, td), recursive = TRUE)
+    identical(h_val, h_csv)
+  }, error = function(e) FALSE),
+  "URS-GXP-05, URS-EXP-04", critical = TRUE,
+  method = "Compare sha256_values(time, conc) against digest(file = 'manual_entry.csv') from create_single_analysis_record()",
+  expected = "Identical 64-hex SHA-256 hash so GxP lineage links typed data to its Analysis Record")
+
+check("AUD2-09", "F2-09: manage_users.R restores working directory via on.exit(), cites validation/renv.lock in RESTORE.md, and audits before store mutation",
+  tryCatch({
+    mu <- paste(readLines("gxp/manage_users.R", warn = FALSE), collapse = "\n")
+    grepl("on.exit(setwd(old), add = TRUE)", mu, fixed = TRUE) &&
+      grepl('lockfile = \\"validation/renv.lock\\"', mu, fixed = TRUE) &&
+      regexpr('log_admin("user_deactivated"', mu, fixed = TRUE) < regexpr("store$credentials$expire[i] <- new", mu, fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-GXP-04, URS-GXP-19", critical = TRUE,
+  method = "Inspect gxp/manage_users.R archive setwd guard, RESTORE.md lockfile path, and fail-closed audit ordering",
+  expected = "on.exit(setwd(old)) present, validation/renv.lock cited, and log_admin runs before store updates")
+
+check("AUD2-10", "F2-10: FDA RSABE separates ilat and dlat so subjects missing Test still contribute to s_WR, and populates dfe/mse",
+  tryCatch({
+    b <- rsa_synth(0.42, 95, n = 24)
+    # Drop Test observations only for Subjects 1 (TRTR) and 13 (RTRT); their R1 and R2 remain intact
+    b <- b[!((b$Subject %in% c("1", "13")) & b$Treatment == "Test"), ]
+    a <- rsabe_assess(b, "CMAX", "2x2x4", "Treatment", "Subject", "Period", "Sequence")
+    full <- be_assess_parameter("rsabe", b, "CMAX", "2x2x4", trt_col = "Treatment",
+                                subj_col = "Subject", per_col = "Period", seq_col = "Sequence")
+    isTRUE(a$ok) && a$n == 22L && a$nd == 24L && a$dfd == 22L && a$dfi == 20L &&
+      is.finite(full$estimate$dfe) && full$estimate$dfe == 20L && is.finite(full$estimate$mse)
+  }, error = function(e) FALSE),
+  "URS-BE-14", critical = TRUE,
+  method = "24-subject 2x2x4 study with Test dropped for 2 subjects while both Reference periods remain; run rsabe_assess() and be_assess_parameter()",
+  expected = "n_I = 22 (dfi = 20), n_D = 24 (dfd = 22), and out$estimate$dfe and mse are finite")
+
+check("AUD2-11", "F2-11: Unbalanced crossover fixed-effects ANOVA reports Type III SS(Sequence | Period, Treatment) matching drop1()",
+  tryCatch({
+    d <- reg_be_grain(c("TR", "RT"), 8, ratio = 0.96, sd_w = 0.18, seed = 42)
+    # Make sequences unbalanced (drop 3 subjects from RT)
+    d <- d[!(d$Sequence == "RT" & d$Subject %in% c("9", "10", "11")), ]
+    d$Treatment <- factor(d$Treatment, levels = c("R", "T"))
+    out <- fit_be_parameter(d, "CMAX", design = "2x2x2", model_type = "fixed",
+                            trt_col = "Treatment", subj_col = "Subject", per_col = "Period", seq_col = "Sequence")
+    dc <- d[!is.na(d$CMAX) & d$CMAX > 0, ]
+    comp <- names(which(tapply(as.character(dc$Treatment), dc$Subject, function(v) length(unique(v))) == 2L))
+    dc <- dc[dc$Subject %in% comp, ]
+    m_seq <- lm(log(CMAX) ~ factor(Sequence) + factor(Period) + factor(Treatment), data = dc)
+    ss_type3 <- drop1(m_seq, ~ factor(Sequence), test = "F")["factor(Sequence)", "Sum of Sq"]
+    ss_got <- out$anova["Sequence", "Sum of Sq"]
+    length(ss_got) == 1L && is.finite(ss_got) && abs(ss_got - ss_type3) < 1e-10
+  }, error = function(e) FALSE),
+  "URS-BE-04, URS-BE-06", critical = TRUE,
+  method = "Unbalanced 2x2x2 crossover (8 TR vs 5 RT): compare out$anova['Sequence', 'Sum of Sq'] against drop1(lm(log(PK) ~ Sequence + Period + Treatment))",
+  expected = "Exact agreement (< 1e-10) with partial Type III SS(Sequence | Period, Treatment)")
+
+check("AUD2-12", "F2-12: Acceptance limits evaluate on SAS half-up 2-decimal rounded bounds, and EMA ABEL warns below 12 Reference subjects",
+  tryCatch({
+    pass_lo <- be_limits_pass(79.996, 110.0, 80, 125)
+    fail_lo <- !be_limits_pass(79.994, 110.0, 80, 125)
+    pass_hi <- be_limits_pass(90.0, 125.004, 80, 125)
+    fail_hi <- !be_limits_pass(90.0, 125.005, 80, 125)
+    # 8-subject replicate study under EMA ABEL -> warns about < 12 Reference subjects
+    d8 <- rsa_synth(0.40, 95, n = 8)
+    r8 <- be_assess_parameter("abel", d8, "CMAX", "2x2x4", trt_col = "Treatment",
+                              subj_col = "Subject", per_col = "Period", seq_col = "Sequence")
+    notes8 <- be_scaled_notes(r8$row, list(CMAX = r8$scaled))
+    pass_lo && fail_lo && pass_hi && fail_hi && any(grepl("recommends at least 12 subjects", notes8, fixed = TRUE))
+  }, error = function(e) FALSE),
+  "URS-BE-04, URS-BE-15", critical = TRUE,
+  method = "be_limits_pass() at 79.996, 79.994, 125.004 and 125.005 against [80, 125]; be_scaled_notes() on 8-subject ABEL run",
+  expected = "79.996 and 125.004 pass, 79.994 and 125.005 fail; ABEL emits < 12 Reference subjects note")
+
+check("AUD2-13", "F2-13: Parallel covariate adjustment drops unused factor levels on complete PK rows and labels ANOVA terms cleanly",
+  tryCatch({
+    d <- read.csv(example_path("example_be_parallel_covariates.csv"), stringsAsFactors = FALSE)
+    cm <- list(subject = "Subject", time = "Time", conc = "Conc", treatment = "Treatment", dose = "Dose")
+    ds <- prepare_pk_dataset(d, cm, list(lloq = 0.5, blq_rule = "rule1"))
+    r <- suppressWarnings(run_nca(ds$data, ds$col_map, rep_settings))
+    # Give Subject 1 a unique categorical level "Other" AND set Subject 1's CMAX to NA so "Other" becomes an empty level on complete rows
+    d_cov <- ds$data
+    d_cov$Sex[d_cov$Subject == d_cov$Subject[1]] <- "Other"
+    d_cov$Sex <- factor(d_cov$Sex, levels = c("F", "M", "Other"))
+    cov_spec <- data.frame(name = c("Weight", "Sex"), type = c("auto", "auto"), transform = c("none", "none"), stringsAsFactors = FALSE)
+    bw <- build_be_data(r, d_cov, ds$col_map, reference = "Reference", covariates = cov_spec)
+    bw$data$CMAX[bw$data$Subject == as.character(d_cov$Subject[1])] <- NA_real_
+    out <- fit_be_parameter(bw$data, "CMAX", "parallel", trt_col = bw$trt_col, subj_col = bw$subj_col, covariates = bw$covariates)
+    is.null(out$reason) && is.finite(out$estimate$ci_lo) &&
+      all(c("Weight", "Sex") %in% rownames(out$anova)) && !any(grepl("^\\.cov_", rownames(out$anova)))
+  }, error = function(e) FALSE),
+  "URS-BE-13", critical = TRUE,
+  method = "Parallel study where one factor level ('Other' in Sex) appears only on a subject with missing PK; run fit_be_parameter()",
+  expected = "droplevels() prevents singular contrast error, CI is finite, and rownames(out$anova) use user-facing covariate names")
+
+check("AUD2-14", "F2-14: Non-parametric Tmax summary reports median, range, Hodges-Lehmann shift and Wilcoxon p-value, and BE summary sheet populates",
+  tryCatch({
+    raw <- read_pk_file("data/example_be_crossover.csv")
+    cm <- list(subject = "Subject", time = "Time", conc = "Concentration",
+               treatment = "Treatment", period = "Period", sequence = "Sequence")
+    ds <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1"))
+    st <- list(admin_route = "extravascular", dose = 100, dose_unit = "mg", time_unit = "h",
+               conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = FALSE)
+    nca_r <- suppressWarnings(run_nca(ds$data, ds$col_map, st))
+    bd <- build_be_data(nca_r, ds$data, ds$col_map, reference = "Reference")$data
+    bd$TMAX[bd$Treatment == "Test"] <- bd$TMAX[bd$Treatment == "Test"] + seq_len(sum(bd$Treatment == "Test")) * 0.25
+    tm_xo <- be_tmax_summary(bd, "Treatment", "Subject", "2x2x2", time_unit = "h")
+    tm_par <- be_tmax_summary(bd[bd$Period == "1", ], "Treatment", "Subject", "parallel", time_unit = "h")
+    pk_sh <- be_pk_summary_sheet(nca_r, c("CMAX", "AUCLST", "TMAX"))
+    !is.null(tm_xo) && tm_xo$paired_n == 6L && is.finite(tm_xo$median_test) && is.finite(tm_xo$median_ref) &&
+      is.finite(tm_xo$hl_diff) && is.finite(tm_xo$p_wilcox) &&
+      !is.null(tm_par) && is.finite(tm_par$median_test) && !is.null(pk_sh) && nrow(pk_sh) >= 6L
+  }, error = function(e) FALSE),
+  "URS-BE-03, URS-BE-08", critical = FALSE,
+  method = "be_tmax_summary() on crossover and parallel layouts; be_pk_summary_sheet() on CMAX, AUCLST and TMAX",
+  expected = "Paired Hodges-Lehmann shift, Wilcoxon p-value and medians computed; Summary_Statistics table populated")
+
+check("AUD2-15", "F2-15: Study Planner preserves caller RNG seed, steps 2x3x3 curves by 3, and computes unbiased 2x3x3 RSABE CV",
+  tryCatch({
+    set.seed(20261206L)
+    s_before <- .Random.seed
+    ss <- planner_sample_size("rsabe", 0.05, 0.80, 0.90, 0.80, 1.25, 0.40, 0.40, "2x3x3")
+    pw <- planner_power(36L, "rsabe", 0.05, 0.90, 0.80, 1.25, 0.40, 0.40, "2x3x3", nsims = 1000)
+    s_after <- .Random.seed
+    # For 2x3x3 RSABE, Var(T - 0.5*(R1 + R2)) = 1.5 * sigma_w^2 under homoscedasticity -> mse / 1.5 recovers sigma_w^2
+    sw2 <- log(0.35^2 + 1)
+    ci_233 <- data.frame(Parameter = "CMAX", Scale = "Ratio T/R (%)", MSE = 1.5 * sw2,
+                         Model = "RSABE (FDA contrasts)", stringsAsFactors = FALSE)
+    cv_233 <- within_cv_from_be(ci_233, param = "CMAX", design = "2x3x3")
+    pw_src <- paste(readLines("R/mod_path_power.R", warn = FALSE), collapse = "\n")
+    identical(s_before, s_after) && is.finite(ss[["Sample size"]]) && is.finite(pw) &&
+      abs(cv_233 - 35.0) < 0.05 && grepl('if (identical(design, "2x3x3")) 3L else 2L', pw_src, fixed = TRUE) &&
+      grepl("cv_pair <- planner_cv(atype, cv_val * 100, cv_val * 100)", pw_src, fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-PWR-01, URS-PWR-03, URS-PWR-04", critical = TRUE,
+  method = "Check .Random.seed invariance across planner_sample_size() and planner_power(); verify within_cv_from_be() for 2x3x3 RSABE and sensitivity/curve wiring",
+  expected = ".Random.seed unchanged, 2x3x3 RSABE CV recovers 35.0%, 2x3x3 curve steps by 3, and sensitivity table uses planner_cv()")
+
+check("AUD2-16", "F2-16: Excluding a t = 0 sample when Dose is recorded only on the t = 0 row preserves the profile's dose",
+  tryCatch({
+    raw <- data.frame(Subject = rep("S1", 5), Time = c(0, 1, 2, 4, 8), Conc = c(0, 12, 9, 5, 2),
+                      Dose = c(250, NA, NA, NA, NA), stringsAsFactors = FALSE)
+    cm <- list(subject = "Subject", time = "Time", conc = "Conc", dose = "Dose")
+    ex <- as_exclusions(data.frame(id = "ex0", level = "sample", subject = "S1", treatment = "", period = "",
+                                   time = 0, category = "sample handling error", detail = "hemolysed",
+                                   protocol_section = "", after_be = FALSE, created_utc = "2026-01-01 00:00:00",
+                                   created_by = "qa", stringsAsFactors = FALSE))
+    ds <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1", exclusions = ex))
+    dv <- dose_by_profile(ds$data, cm)
+    unname(dv) == 250 && nrow(ds$data) == 4L
+  }, error = function(e) FALSE),
+  "URS-DAT-09, URS-NCA-05", critical = TRUE,
+  method = "Dataset with Dose = 250 on t = 0 only and NA on post-dose rows; exclude t = 0 sample via prepare_pk_dataset()",
+  expected = "Remaining 4 rows retain Dose = 250 and dose_by_profile() returns 250")
+
+check("AUD2-17", "F2-17: Parent NCA rejects non-positive doses while Metabolite mode blanks apparent CL and V with warning",
+  tryCatch({
+    st_bad <- modifyList(theoph_settings, list(dose = 0))
+    r_bad_b <- suppressWarnings(run_nca(theoph, theoph_cm, st_bad))
+    r_bad_s <- suppressWarnings(run_single_nca(theoph$Time[1:11], theoph$Conc[1:11], st_bad))
+    warns <- character(0)
+    st_met <- modifyList(theoph_settings, list(analyte_role = "metabolite", dose = 0))
+    r_met <- withCallingHandlers(run_nca(theoph, theoph_cm, st_met),
+                                 warning = function(w) { warns <<- c(warns, conditionMessage(w)); invokeRestart("muffleWarning") })
+    is.null(r_bad_b) && is.null(r_bad_s) && !is.null(r_met) &&
+      all(is.na(r_met$CLFO)) && all(is.na(r_met$VZFO)) && all(is.finite(r_met$CMAX)) && all(is.finite(r_met$AUCLST)) &&
+      any(grepl("Metabolite mode", warns, fixed = TRUE))
+  }, error = function(e) FALSE),
+  "URS-NCA-01, URS-NCA-05", critical = TRUE,
+  method = "run_nca() and run_single_nca() with dose = 0 (parent); run_nca() with analyte_role = 'metabolite'",
+  expected = "Parent mode returns NULL on dose <= 0; Metabolite mode computes Cmax/AUC and sets CL/F and Vz/F to NA with warning")
+
+check("AUD2-18", "F2-18: BLQ no_fit blanks orphaned R2/LAMZNPT diagnostics, tied Cmax uses latest peak time, and partial AUC prefers measured Cmax",
+  tryCatch({
+    # 1) All post-Cmax points BLQ-imputed under Rule 4 -> no_fit -> R2, R2ADJ, LAMZNPT must be NA
+    raw_nf <- data.frame(Subject = "S1", Time = c(0, 1, 2, 4, 8, 12),
+                         Conc = c("0", "20", "<1", "<1", "<1", "2"), stringsAsFactors = FALSE)
+    cm_nf <- list(subject = "Subject", time = "Time", conc = "Conc")
+    ds_nf <- prepare_pk_dataset(raw_nf, cm_nf, list(lloq = 1, blq_rule = "rule4"))
+    st_nf <- list(admin_route = "extravascular", dose = 100, dose_unit = "mg", time_unit = "h",
+                  conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = FALSE)
+    r_nf_s <- suppressWarnings(run_single_nca(ds_nf$data$Time, ds_nf$data$Conc, st_nf, is_blq = ds_nf$data[[BLQ_FLAG_COLUMN]]))
+    r_nf_b <- suppressWarnings(run_nca(ds_nf$data, cm_nf, st_nf))
+    # 2) Tied Cmax at t = 1 and t = 2 -> candidate terminal points start strictly after t = 2
+    cand_tie <- lz_candidate_points(c(0, 1, 2, 4, 8, 12), c(0, 15, 15, 10, 5, 2), route = "extravascular")
+    # 3) Partial AUC [0, 2] with measured C = 0.3 at t = 1 and BLQ-imputed LLOQ/2 = 0.5 at t = 0.5 -> CMAX_0_2 = 0.3
+    pauc_sp <- partial_auc_spec(data.frame(start = 0, end = "2", cmax = TRUE, role = "pivotal"))
+    pf <- partial_auc_profile(c(TLST = 8, AUCLST = 10, .PAUC1 = 1), pauc_sp,
+                              time = c(0, 0.5, 1, 2, 8), conc = c(0, 0.5, 0.3, 0.2, 0.1),
+                              is_blq = c(TRUE, TRUE, FALSE, FALSE, FALSE))
+    all(is.na(r_nf_s[c("LAMZ", "R2", "R2ADJ", "LAMZNPT")])) &&
+      all(is.na(unlist(r_nf_b[1, c("LAMZ", "R2", "R2ADJ", "LAMZNPT")]))) &&
+      identical(which(cand_tie$term), 4:6) &&
+      abs(pf$values[["CMAX_0_2"]] - 0.3) < 1e-12 && abs(pf$values[["TMAX_0_2"]] - 1) < 1e-12
+  }, error = function(e) FALSE),
+  "URS-NCA-03, URS-NCA-12, URS-NCA-13", critical = TRUE,
+  method = "Rule 4 profile with < 2 measured post-Cmax points; lz_candidate_points() with tied Cmax; partial_auc_profile() with BLQ-imputed LLOQ/2 > measured sample",
+  expected = "Orphaned R2/R2ADJ/LAMZNPT blanked on no_fit, tied Cmax excludes t = 2, and CMAX_0_2 selects measured 0.3 at t = 1")
+
+check("AUD2-19", "F2-19: summarize_pk_params() handles n = 1 Geo_Mean and discrete time NA Geo_Mean, and dose_proportionality_table() fits Smith power model",
+  tryCatch({
+    df_one <- data.frame(CMAX = 25, TMAX = 1.5, TLAG = 0.5, TLST = 12)
+    s_one <- summarize_pk_params(df_one, c("CMAX", "TMAX", "TLAG", "TLST"))
+    # Exact power-law data Y = 2 * Dose^1.0 -> beta = 1.0
+    dp_df <- data.frame(Subject = as.character(1:12), Dose = rep(c(50, 100, 200, 400), each = 3),
+                        CMAX = 2 * rep(c(50, 100, 200, 400), each = 3) * exp(rep(c(-0.02, 0, 0.02), 4)),
+                        AUCLST = 10 * rep(c(50, 100, 200, 400), each = 3) * exp(rep(c(0.01, -0.01, 0), 4)),
+                        stringsAsFactors = FALSE)
+    dp_tab <- dose_proportionality_table(dp_df, stats::setNames(dp_df$Dose, dp_df$Subject), params = c("CMAX", "AUCLST"))
+    abs(s_one$Geo_Mean[s_one$Parameter == "CMAX"] - 25) < 1e-9 &&
+      all(is.na(s_one$Geo_Mean[s_one$Parameter %in% c("TMAX", "TLAG")])) &&
+      all(is.na(s_one$Geo_CV_pct[s_one$Parameter %in% c("TMAX", "TLAG", "TLST")])) &&
+      !is.null(dp_tab) && nrow(dp_tab) == 2L && all(abs(dp_tab$Slope_beta - 1) < 1e-3)
+  }, error = function(e) FALSE),
+  "URS-NCA-06, URS-NCA-11", critical = FALSE,
+  method = "summarize_pk_params() on n = 1 row and time metrics; dose_proportionality_table() across 4 dose levels",
+  expected = "n = 1 CMAX Geo_Mean = 25, TMAX/TLAG have NA Geo_Mean, and power-model slope beta = 1.0")
+
+check("AUD2-20", "F2-20: ADNCA converter prioritizes TRTA/TRTSEQA, filters EVID != 0, allows DTYPE = COPY, and refuses extreme negative ARRLT",
+  tryCatch({
+    ad <- adnca_read(example_path("example_adnca.csv"))
+    # 1) Add TRTA != TRTP on Subject 1, an EVID = 1 dosing row, and a DTYPE = "COPY" row
+    ad1 <- ad
+    ad1$TRTA <- ad1$TRTP; ad1$TRTA[1:12] <- "ActualTest"
+    ad1$EVID <- 0L
+    dose_row <- ad1[1, ]; dose_row$EVID <- 1L; dose_row$AVAL <- 99999; dose_row$NRRLT <- 0.123
+    copy_row <- ad1[1, ]; copy_row$DTYPE <- "COPY"; copy_row$NRRLT <- 36
+    ad_mix <- rbind(ad1, dose_row, copy_row)
+    cv <- adnca_convert(ad_mix, time = "NRRLT")
+    # 2) Extreme negative ARRLT (-20 h on a 24 h profile) refused even with zero_predose = TRUE
+    ad_neg <- ad; ad_neg$ARRLT[1] <- -20
+    neg_err <- tryCatch({ adnca_convert(ad_neg, time = "ARRLT", zero_predose = TRUE); FALSE },
+                        error = function(e) grepl("far before dosing", conditionMessage(e), fixed = TRUE))
+    "ActualTest" %in% cv$flat$Treatment && !(99999 %in% cv$flat$Conc) &&
+      36 %in% cv$flat$Time && any(grepl('DTYPE = "COPY"', cv$notes, fixed = TRUE)) && neg_err
+  }, error = function(e) FALSE),
+  "URS-DAT-05", critical = TRUE,
+  method = "adnca_convert() with TRTA != TRTP, EVID = 1 dosing record, DTYPE = 'COPY' record, and ARRLT = -20 h with zero_predose = TRUE",
+  expected = "TRTA used, EVID = 1 dropped, DTYPE = 'COPY' retained with note, and ARRLT = -20 h refused")
+
+check("AUD2-21", "F2-21: Data quality and interlocks detect late-row mixed analytes, sparse crossover periods, >ULOQ strings, bad dose_weight, and PII columns",
+  tryCatch({
+    # 1) Mixed analyte appearing after row 100
+    d_an <- data.frame(Subject = rep(as.character(1:15), each = 8), Time = rep(c(0, 1, 2, 4, 6, 8, 12, 24), 15),
+                       Conc = rep(c(0, 10, 8, 6, 4, 3, 2, 1), 15), Analyte = c(rep("DrugA", 110), rep("MetabB", 10)),
+                       stringsAsFactors = FALSE)
+    cm_an <- list(subject = "Subject", time = "Time", conc = "Conc")
+    qc_an <- run_data_quality_check(d_an, cm_an)
+    # 2) 2x2x4 crossover with 2 samples per period (8 rows/subject) -> flagged < 3 per profile; plus PII, >ULOQ, and dose_weight <= 0
+    d_sp <- data.frame(Subject = rep("S1", 8), Treatment = rep(c("T", "R", "T", "R"), each = 2),
+                       Period = rep(1:4, each = 2), Time = rep(c(0, 2), 4),
+                       Conc = c("0", ">1000", "0", "8", "0", "9", "0", "7"),
+                       Dose = 5, Wt = c(70, 70, 0, 70, 70, 70, 70, 70), Patient_Name = "Alice",
+                       stringsAsFactors = FALSE)
+    cm_sp <- list(subject = "Subject", time = "Time", conc = "Conc", treatment = "Treatment",
+                  period = "Period", dose = "Dose", dose_weight = "Wt")
+    qc_sp <- run_data_quality_check(d_sp, cm_sp)
+    f_sp <- qc_sp$findings
+    !qc_an$pass && any(grepl("Analyte", qc_an$findings$Message)) &&
+      any(f_sp$Severity == "WARNING" & grepl("< 3 observations", f_sp$Message, fixed = TRUE)) &&
+      any(f_sp$Severity == "ERROR" & grepl("above-ULOQ", f_sp$Message, fixed = TRUE)) &&
+      any(f_sp$Severity == "ERROR" & grepl("Body-weight", f_sp$Message, fixed = TRUE)) &&
+      any(f_sp$Severity == "WARNING" & f_sp$Category == "Privacy")
+  }, error = function(e) FALSE),
+  "URS-DAT-03", critical = FALSE,
+  method = "run_data_quality_check() on 120-row mixed-analyte table, and on 2x2x4 2-sample/period dataset with >1000, Wt = 0, and Patient_Name",
+  expected = "Mixed analyte, < 3 profile samples, above-ULOQ, invalid body-weight, and PII column all detected")
+
+check("AUD2-22", "F2-22: Batch NCA runs pre-dose M13A check on unexcluded data when exclusions exist, and Single NCA supports lz_reset and step-by-step AUC",
+  tryCatch({
+    mn_src <- paste(readLines("R/mod_path_multi_nca.R", warn = FALSE), collapse = "\n")
+    sn_src <- paste(readLines("R/mod_path_single_nca.R", warn = FALSE), collapse = "\n")
+    grepl("check unexcluded data when exclusions exist", mn_src, fixed = TRUE) &&
+      grepl("summary_key_cols <- function(r, is_ss)", mn_src, fixed = TRUE) &&
+      grepl('input$lz_reset', sn_src, fixed = TRUE) &&
+      grepl("Step-by-step trapezoid breakdown", sn_src, fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-NCA-11, URS-NCA-12, URS-BE-11", critical = FALSE,
+  method = "Inspect R/mod_path_multi_nca.R unexcluded pre-dose check and summary_key_cols(), and R/mod_path_single_nca.R lz_reset and trapezoid table",
+  expected = "Pre-exclusion data used for M13A pre-dose check when exclusions exist; Single NCA has lz_reset and interval AUC breakdown")
+
+check("AUD2-23", "F2-23: Figure exports validate format/bounds/DPI and Bioequivalence module supports IV infusion duration",
+  tryCatch({
+    zf <- tempfile(fileext = ".zip"); td <- tempfile("aud2_23_"); dir.create(td)
+    f <- "data/example_be_crossover.csv"; raw_f <- read_pk_file(f); cm <- auto_detect_columns(names(raw_f))
+    cm <- cm[!vapply(cm, function(v) is.null(v) || is.na(v) || identical(v, ""), logical(1))]
+    p <- ggplot2::ggplot(raw_f, ggplot2::aes(x = .data[[cm$time]], y = .data[[cm$conc]], group = .data[[cm$subject]])) + ggplot2::geom_line()
+    # Unknown format is rejected, and out-of-bounds width/height/dpi are clamped safely
+    bad_fmt <- tryCatch({ create_viz_record(zf, p, list(plot_type = "spaghetti", export_format = "exe"), cm, f, basename(f)); FALSE },
+                        error = function(e) grepl("Unsupported figure export format", conditionMessage(e), fixed = TRUE))
+    create_viz_record(zf, p, list(plot_type = "spaghetti", export_format = "png", figure_width_in = 999, figure_height_in = -5, dpi = 99999),
+                      cm, f, basename(f))
+    utils::unzip(zf, files = "figure_settings.json", exdir = td)
+    js <- jsonlite::fromJSON(file.path(td, "figure_settings.json"))
+    unlink(c(zf, td), recursive = TRUE)
+    be_src <- paste(readLines("R/mod_path_be.R", warn = FALSE), collapse = "\n")
+    bad_fmt && identical(js$visualization$export_format, "png") &&
+      js$visualization$figure_width_in == 20 && js$visualization$figure_height_in == 2 &&
+      js$visualization$dpi == 600L && grepl('"IV Infusion (drip over time)" = "iv_infusion"', be_src, fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-VIZ-06, URS-BE-01, URS-BE-06, URS-BE-08", critical = FALSE,
+  method = "create_viz_record() with export_format = 'exe' and with figure_width_in = 999, figure_height_in = -5, dpi = 99999; inspect R/mod_path_be.R for iv_infusion",
+  expected = "Invalid format refused, dimensions clamped to [2, 20] in and DPI to [72, 600], and BE module offers iv_infusion")
+
+check("AUD2-24", "F2-24: Updated example datasets use '<0.5' BLQ tail strings instead of pre-clamped 0.4, and example_adnca.csv has PCLLOQ = 0.1",
+  tryCatch({
+    par <- read.csv("data/example_be_parallel.csv", stringsAsFactors = FALSE)
+    rep4 <- read.csv("data/example_be_replicate_2x2x4.csv", stringsAsFactors = FALSE)
+    adn <- read.csv("data/example_adnca.csv", stringsAsFactors = FALSE)
+    any(par$Conc == "<0.5") && !any(par$Time > 0 & par$Conc == "0.4") &&
+      any(rep4$Conc == "<0.5") && !any(rep4$Time > 0 & rep4$Conc == "0.4") &&
+      all(adn$PCLLOQ == 0.1)
+  }, error = function(e) FALSE),
+  "URS-DAT-01, URS-UI-02", critical = FALSE,
+  method = "Inspect data/example_be_parallel.csv, data/example_be_replicate_2x2x4.csv and data/example_adnca.csv",
+  expected = "Parallel and 2x2x4 examples contain '<0.5' tail entries (no pre-clamped 0.4), and example_adnca.csv has PCLLOQ = 0.1")
+
+check("AUD2-25", "F2-25: NonCompart >= 0.8.5 steady-state shim matches NonCompart 0.8.0 SS = TRUE bit-for-bit, and install_and_run.R supports --check-only",
+  tryCatch({
+    t_ss <- c(0, 1, 2, 4, 8, 12); c_ss <- c(4.2, 18.5, 15.1, 9.8, 5.6, 4.1)
+    st_ss <- list(admin_route = "extravascular", dose = 200, dose_unit = "mg", time_unit = "h",
+                  conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, is_steady_state = TRUE, tau = 12)
+    r_direct <- run_single_nca(t_ss, c_ss, st_ss)
+    s_raw <- NonCompart::sNCA(t_ss, c_ss, dose = 200, adm = "Extravascular", down = "Log",
+                              doseUnit = "mg", timeUnit = "h", concUnit = "ng/mL", SS = FALSE, R2ADJ = 0,
+                              iAUC = data.frame(Name = ".AUCTAU_SS", Start = 0, End = 12, stringsAsFactors = FALSE))
+    s_shimmed <- steady_state_parameters(.nc_ss_shim(s_raw, 200, "Extravascular", st_ss, 0),
+                                         t_ss, c_ss, 12, lamz_rejected = FALSE, window = ctau_window(st_ss, 12))
+    chk_out <- system2(file.path(R.home("bin"), "Rscript"), c("install_and_run.R", "--check-only"), stdout = TRUE, stderr = TRUE)
+    cols_cmp <- c("AUCTAU", "CAVG", "CMIN_SS", "CTAU_SS", "CLFO", "VZFO", "FLUCTP", "SWING")
+    isTRUE(all.equal(r_direct[cols_cmp], s_shimmed[cols_cmp], tolerance = 1e-12)) &&
+      any(grepl("required packages are installed", chk_out, fixed = TRUE))
+  }, error = function(e) FALSE),
+  "URS-NCA-07, URS-GEN-01", critical = TRUE,
+  method = "Compare steady-state parameters via .nc_ss_shim(SS = FALSE) against run_single_nca(); execute Rscript install_and_run.R --check-only",
+  expected = "AUCTAU, CAVG, CMIN_SS, CTAU_SS, CLFO, VZFO, FLUCTP and SWING agree to 1e-12; --check-only exits cleanly")
+
+end_section("AUD2")
+
+# =============================================================================
 # SECTION DOC: The statistics text says what the code does
 # =============================================================================
 # The Statistical Methods page, the help topics and the scope statement are
@@ -8566,7 +9157,7 @@ check("DOC-05", "The counts in the READMEs, the version history and the protocol
     zip_txt <- function(f) { td <- tempfile(); dir.create(td); utils::unzip(f, "word/document.xml", exdir = td)
       gsub("<[^>]+>", "", paste(readLines(file.path(td, "word", "document.xml"), warn = FALSE, encoding = "UTF-8"), collapse = "")) }
     iq <- zip_txt("validation/NCA_Assistant_IQOQPQ.docx"); urs <- zip_txt("validation/NCA_Assistant_URS.docx")
-    man <- zip_txt("NCA_Assistant_User_Manual_v1.9.docx")
+    man <- zip_txt("NCA_Assistant_User_Manual_v2.0.docx")
     ok <- c(
       identical(num(r1, "executes (\\d+) automated tests \\(plus (\\d+) manual"), c(n_auto, n_man)),
       identical(num(r2, "runs \\*\\*(\\d+) automated tests\\*\\*"), n_auto),
@@ -8632,3 +9223,4 @@ writeLines(c(paste("NCA Assistant", APP_VERSION, "- validation run", format(Sys.
            "validation/validation_environment.txt")
 cat("\nResults: validation/validation_results.csv\n")
 cat("Validation complete:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"), "\n")
+if (!interactive() && nrow(cf) > 0) quit(status = 1, save = "no")

@@ -34,6 +34,7 @@ BE_DESIGNS <- data.frame(
   replicated     = c(FALSE, TRUE, TRUE, TRUE, FALSE, FALSE),
   plan_abe       = c(TRUE, TRUE, TRUE, TRUE, TRUE, FALSE),
   plan_scaled    = c(FALSE, TRUE, TRUE, TRUE, FALSE, FALSE),
+  plan_rsabe     = c(FALSE, FALSE, TRUE, TRUE, FALSE, FALSE),
   plan_ntid      = c(FALSE, FALSE, FALSE, TRUE, FALSE, FALSE),
   verdict        = c(TRUE, TRUE, TRUE, TRUE, TRUE, FALSE),
   analysis_note  = c("Standard ABE, EMA Method A model.",
@@ -69,7 +70,8 @@ be_analysis_choices <- function() {
 planner_designs <- function(method) {
   keep <- switch(method,
                  abe = BE_DESIGNS$plan_abe,
-                 abel = , rsabe = BE_DESIGNS$plan_scaled,
+                 abel = BE_DESIGNS$plan_scaled,
+                 rsabe = BE_DESIGNS$plan_rsabe,
                  ntid = BE_DESIGNS$plan_ntid,
                  BE_DESIGNS$plan_abe)
   stats::setNames(BE_DESIGNS$label[keep], BE_DESIGNS$powertost_code[keep])
@@ -163,15 +165,28 @@ planner_cv_label <- function(analysis_type, design) {
   "Within-subject variability (CV %)"
 }
 
+#' Preserve and restore global .Random.seed around PowerTOST setseed = TRUE calls
+.with_saved_seed <- function(expr) {
+  had <- exists(".Random.seed", envir = globalenv(), inherits = FALSE)
+  if (had) old <- get(".Random.seed", envir = globalenv(), inherits = FALSE)
+  on.exit({
+    if (had) assign(".Random.seed", old, envir = globalenv())
+    else if (exists(".Random.seed", envir = globalenv(), inherits = FALSE))
+      rm(".Random.seed", envir = globalenv())
+  }, add = TRUE)
+  force(expr)
+}
+
 #' Sample size for a planner method: the PowerTOST call the app makes
 #'
 #' ABEL, RSABE and NTID are simulations. setseed = TRUE (PowerTOST's default,
 #' passed explicitly here and in planner_power()) fixes the seed, so the same
-#' inputs always give the same sample size and power.
+#' inputs always give the same sample size and power without resetting the R
+#' session's global PRNG state.
 #' @param cv_dec CV as a fraction (ABE); cv_arg planner_cv() result (scaled)
 #' @return PowerTOST's result data frame (column "Sample size")
 planner_sample_size <- function(atype, alpha, targetpower, theta0, theta1, theta2, cv_dec, cv_arg, design) {
-  switch(atype,
+  .with_saved_seed(switch(atype,
     "abe"   = PowerTOST::sampleN.TOST(alpha = alpha, targetpower = targetpower, theta0 = theta0,
                                       theta1 = theta1, theta2 = theta2, CV = cv_dec, design = design,
                                       method = "exact", print = FALSE),
@@ -190,7 +205,7 @@ planner_sample_size <- function(atype, alpha, targetpower, theta0, theta1, theta
       f(alpha = alpha, targetpower = targetpower, theta0 = theta0, CV = cv_arg, design = design,
         print = FALSE, details = FALSE, nsims = 1e5, setseed = TRUE)
     },
-    stop("Unknown study type: ", atype))
+    stop("Unknown study type: ", atype)))
 }
 
 #' Power for a planner method and sample size; NA when it cannot be computed
@@ -198,7 +213,7 @@ planner_power <- function(n, atype, alpha, theta0, theta1, theta2, cv_dec, cv_wr
   if (is.null(cv_wr_dec) || is.na(cv_wr_dec)) cv_wr_dec <- cv_dec
   # Scaled methods need c(CVwT, CVwR); see planner_cv()
   cv_arg <- planner_cv(atype, cv_dec * 100, cv_wr_dec * 100)
-  tryCatch(
+  .with_saved_seed(tryCatch(
     switch(atype,
       "abe"   = PowerTOST::power.TOST(alpha = alpha, theta0 = theta0, theta1 = theta1, theta2 = theta2,
                                       CV = cv_dec, n = n, design = design, method = "exact"),
@@ -214,7 +229,7 @@ planner_power <- function(n, atype, alpha, theta0, theta1, theta2, cv_dec, cv_wr
         f(alpha = alpha, theta0 = theta0, CV = cv_arg, n = n, design = design, nsims = nsims, setseed = TRUE)
       },
       NA_real_),
-    error = function(e) NA_real_)
+    error = function(e) NA_real_))
 }
 
 #' A detected or selected design code in words, for the screen

@@ -287,9 +287,12 @@ exclusions_server <- function(id, shared) {
       # these data were already shown (in this session, or in controlled mode
       # in the audit trail), so re-entering one after a reload hides nothing
       imp$after_be <- imp$after_be | be_results_seen(shared)
-      imp$imported_utc <- format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+      imp$imported_utc <- gxp_utc_now()
+      dsha <- gxp_data_sha256(shared$study_info)
       for (i in seq_len(nrow(imp)))
         if (!gxp_guard("exclusion_imported", object = exclusion_labels(imp[i, , drop = FALSE]),
+                       sha256 = dsha,
+                       reason = paste0(imp$category[i], if (!is.na(imp$detail[i]) && nzchar(imp$detail[i])) paste0(": ", imp$detail[i]) else ""),
                        details = c(as.list(imp[i, c("id", "level", "time", "category", "detail", "protocol_section",
                                                     "after_be", "created_utc", "created_by", "restored_utc")]),
                                    list(file = f$name)))) return()
@@ -311,7 +314,7 @@ exclusions_server <- function(id, shared) {
       if (lvl == "sample" && any(times <= 0) && !isTRUE(input$dlg_confirm_predose)) {
         showNotification("Confirm that the pre-dose sample is left out.", type = "error", duration = NULL); return()
       }
-      now <- format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+      now <- gxp_utc_now()
       new <- as_exclusions(data.frame(
         id = paste0("x", format(as.numeric(Sys.time()) * 1000, scientific = FALSE), "_", seq_along(times)),
         level = lvl, subject = p$Subject,
@@ -322,8 +325,11 @@ exclusions_server <- function(id, shared) {
           paste0("yes", if (nzchar(.nz(input$dlg_section))) paste0(", ", input$dlg_section)) else "no",
         after_be = be_results_seen(shared), created_utc = now, created_by = who(),
         restored_utc = NA, restore_reason = NA, stringsAsFactors = FALSE))
+      dsha <- gxp_data_sha256(shared$study_info)
+      why_txt <- paste0(cat, if (nzchar(det)) paste0(": ", det) else "")
       for (i in seq_len(nrow(new)))
         if (!gxp_guard("exclusion_added", object = exclusion_labels(new[i, , drop = FALSE]),
+                       sha256 = dsha, reason = why_txt,
                        details = as.list(new[i, c("level", "time", "category", "detail", "protocol_section", "after_be")]))) return()
       shared$exclusions <- rbind(as_exclusions(shared$exclusions), new)
       if (lvl == "sample") reprepare()
@@ -338,8 +344,10 @@ exclusions_server <- function(id, shared) {
       why <- trimws(.nz(input$restore_reason))
       if (gxp_enabled() && !nzchar(why)) { showNotification("Give a reason for restoring.", type = "error", duration = NULL); return() }
       if (!gxp_guard("exclusion_restored", object = exclusion_labels(ex[i, , drop = FALSE]),
+                     sha256 = gxp_data_sha256(shared$study_info),
+                     reason = if (nzchar(why)) why else NULL,
                      details = list(id = ex$id[i], reason = why))) return()
-      ex$restored_utc[i] <- format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+      ex$restored_utc[i] <- gxp_utc_now()
       ex$restore_reason[i] <- if (nzchar(why)) why else NA
       shared$exclusions <- ex
       if (ex$level[i] == "sample") reprepare()

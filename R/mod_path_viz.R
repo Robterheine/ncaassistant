@@ -391,7 +391,7 @@ path_viz_server <- function(id, shared) {
         icon("download", class = "me-1 text-success"),
         tags$strong("Will export: "), lbl,
         tags$span(class = "text-muted ms-1",
-                  "\u2014 one static file (PNG / PDF / SVG)")
+                  "- one static file (PNG / PDF / SVG)")
       )
     })
 
@@ -899,8 +899,9 @@ path_viz_server <- function(id, shared) {
 
     # ---- Download handler --------------------------------------------------
     plot_file_name <- function() {
-      fmt <- input$export_format %||% "png"
-      pt  <- input$plot_type     %||% "spaghetti"
+      fmt_raw <- tolower(as.character(input$export_format %||% "png")[1])
+      fmt <- if (fmt_raw %in% c("png", "pdf", "svg")) fmt_raw else "png"
+      pt  <- input$plot_type %||% "spaghetti"
       pfx <- if (pt == "both") {
         if ((input$export_which %||% "spaghetti") == "summary")
           "summary" else "spaghetti"
@@ -910,10 +911,11 @@ path_viz_server <- function(id, shared) {
     output$dl_plot <- downloadHandler(
       filename = plot_file_name,
       content = function(file) {
-        w   <- as.numeric(input$export_width  %||% 7)
-        h   <- as.numeric(input$export_height %||% 5)
-        r   <- as.integer(input$export_dpi    %||% 300)
-        fmt <- input$export_format %||% "png"
+        w   <- suppressWarnings(as.numeric(input$export_width  %||% 7))
+        h   <- suppressWarnings(as.numeric(input$export_height %||% 5))
+        r   <- suppressWarnings(as.integer(input$export_dpi    %||% 300))
+        fmt_raw <- tolower(as.character(input$export_format %||% "png")[1])
+        fmt <- if (fmt_raw %in% c("png", "pdf", "svg")) fmt_raw else "png"
 
         if (is.na(w) || w < 2 || w > 20) {
           showNotification("Width must be between 2 and 20 inches.",
@@ -922,6 +924,11 @@ path_viz_server <- function(id, shared) {
         }
         if (is.na(h) || h < 2 || h > 20) {
           showNotification("Height must be between 2 and 20 inches.",
+                           type = "error", duration = NULL)
+          return(NULL)
+        }
+        if (is.na(r) || r < 72L || r > 600L) {
+          showNotification("Resolution must be between 72 and 600 DPI.",
                            type = "error", duration = NULL)
           return(NULL)
         }
@@ -969,6 +976,15 @@ path_viz_server <- function(id, shared) {
       filename = record_file_name,
       content = function(file) {
         req(shared$data_ready, plot_rendered(), shared$col_map, shared$study_info)
+        w <- suppressWarnings(as.numeric(input$export_width  %||% 7))
+        h <- suppressWarnings(as.numeric(input$export_height %||% 5))
+        r <- suppressWarnings(as.integer(input$export_dpi    %||% 300))
+        if (is.na(w) || w < 2 || w > 20 || is.na(h) || h < 2 || h > 20 ||
+            is.na(r) || r < 72L || r > 600L) {
+          showNotification("Figure width and height must be 2 to 20 in and DPI 72 to 600.",
+                           type = "error", duration = NULL)
+          return(NULL)
+        }
 
         withProgress(message = "Generating figure record...", value = 0.4, {
           p <- tryCatch(resolve_export_plot(), error = function(e) NULL)
@@ -983,6 +999,7 @@ path_viz_server <- function(id, shared) {
 
           # Fallback: persist raw data to a temp file if the original is gone
           fallback_dir <- NULL
+          on.exit(if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE), add = TRUE)
           if (is.null(original_path) || !file.exists(original_path)) {
             original_path <- fallback_copy_path(original_name)
             fallback_dir <- dirname(original_path)
@@ -995,6 +1012,9 @@ path_viz_server <- function(id, shared) {
           n_subj <- tryCatch(length(unique(shared$pk_data[[cm$subject]])),
                              error = function(e) NA)
           n_obs  <- tryCatch(nrow(shared$pk_data), error = function(e) NA)
+
+          fmt_raw <- tolower(as.character(input$export_format %||% "png")[1])
+          fmt <- if (fmt_raw %in% c("png", "pdf", "svg")) fmt_raw else "png"
 
           # Build a fresh viz_settings snapshot (don't depend on the observer
           # having fired yet)
@@ -1014,10 +1034,10 @@ path_viz_server <- function(id, shared) {
             x_tick            = input$x_tick         %||% "",
             show_points_spaghetti = isTRUE(input$show_points_spaghetti),
             show_points_summary   = isTRUE(input$show_points_summary),
-            figure_width_in   = as.numeric(input$export_width  %||% 7),
-            figure_height_in  = as.numeric(input$export_height %||% 5),
-            dpi               = as.integer(input$export_dpi    %||% 300),
-            export_format     = input$export_format  %||% "png",
+            figure_width_in   = w,
+            figure_height_in  = h,
+            dpi               = r,
+            export_format     = fmt,
             blq_excluded_n    = blq_n_summary(),
             exclusions        = shared$exclusions,
             shade_partial_aucs = shade_spec()
@@ -1045,7 +1065,6 @@ path_viz_server <- function(id, shared) {
           gxp_record_done(file, record_file_name(), "figure", input$record_study, rec_out, queued = FALSE,
                           data_sha256 = gxp_data_sha256(shared$study_info))
           notify_reproduction(rec_out)
-          if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE)
         })
       }
     )
@@ -1053,6 +1072,8 @@ path_viz_server <- function(id, shared) {
     # ---- Write viz settings back to shared (for analysis record) ----------
     observe({
       req(shared$data_ready, plot_rendered())
+      fmt_raw <- tolower(as.character(input$export_format %||% "png")[1])
+      fmt <- if (fmt_raw %in% c("png", "pdf", "svg")) fmt_raw else "png"
       shared$viz_settings <- list(
         plot_type         = input$plot_type      %||% "spaghetti",
         export_which      = input$export_which   %||% "spaghetti",
@@ -1072,7 +1093,7 @@ path_viz_server <- function(id, shared) {
         figure_width_in   = as.numeric(input$export_width  %||% 7),
         figure_height_in  = as.numeric(input$export_height %||% 5),
         dpi               = as.integer(input$export_dpi    %||% 300),
-        export_format     = input$export_format  %||% "png",
+        export_format     = fmt,
         blq_excluded_n    = blq_n_summary(),
         exclusions        = shared$exclusions,
         shade_partial_aucs = shade_spec()
@@ -1080,12 +1101,4 @@ path_viz_server <- function(id, shared) {
     })
 
   })
-}
-
-
-# ---------------------------------------------------------------------------
-# Null-coalescing helper (file-scope so it is available inside server closure)
-# ---------------------------------------------------------------------------
-`%||%` <- function(x, y) {
-  if (!is.null(x) && length(x) > 0 && !is.na(x[1])) x else y
 }

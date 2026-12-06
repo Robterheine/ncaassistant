@@ -48,7 +48,7 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
   raw_data <- data
   # Decimal-comma numbers stored as text are read exactly as the pipeline will
   # read them (see normalise_decimal_comma() in R/pipeline.R)
-  for (cc in unique(c(col_map$time, col_map$conc, col_map$dose))) {
+  for (cc in unique(c(col_map$time, col_map$conc, col_map$dose, col_map$dose_weight))) {
     if (is.null(cc) || !cc %in% names(data)) next
     pts <- comma_file_point_values(data[[cc]], dec)
     if (length(pts) > 0)
@@ -84,6 +84,22 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
         "Verify this is the correct file.")
   } else {
     add("OK", "Structure", paste(n_rows, "rows ×", n_cols, "columns loaded"))
+  }
+
+  # Direct-identifier PII column check (GDPR data minimisation before archiving
+  # raw uploads into Analysis Records or Controlled Mode bundles)
+  pii_norm <- gsub("^_+|_+$", "", tolower(gsub("[^a-zA-Z0-9]+", "_", names(data))))
+  pii_tokens <- c("name", "first_name", "last_name", "full_name", "patient_name",
+                  "subject_name", "dob", "date_of_birth", "birth_date", "birthdate",
+                  "ssn", "bsn", "mrn", "nhs_number", "hospital_id",
+                  "email", "e_mail", "phone", "telephone", "mobile", "address",
+                  "street", "postal_code", "zip_code")
+  pii_cols <- names(data)[pii_norm %in% pii_tokens]
+  if (length(pii_cols) > 0) {
+    add("WARNING", "Privacy",
+        paste0("Possible direct-identifier (PII) column(s) detected: ", paste(pii_cols, collapse = ", ")),
+        "Uploaded files are copied verbatim into Analysis Records and Controlled Mode archives.",
+        "Pseudonymise the dataset and remove direct personal identifiers before uploading.")
   }
 
   # Interlocks that need no column mapping (file shape, units): R/interlocks.R
@@ -182,44 +198,26 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
                " (", length(unique(time_valid)), " unique time points)"))
   }
   
-  # Large time gap check — per subject to avoid between-period gaps in crossover
-  # triggering false positives. Gaps > 24h within a single profile may indicate
-  # missed samples or data entry errors that could affect AUC estimation.
+  # Large time gap check - per profile (Subject x Treatment x Period) so
+  # replicate periods of the same treatment stay separate. Gaps > 24 h within a
+  # profile may indicate missed samples or data entry errors.
   if (!is.null(col_map$subject) && col_map$subject %in% names(data)) {
-    subjects_tg <- unique(data[[col_map$subject]])
+    pk_tg <- profile_key(data, col_map)
     gap_subjects <- c()
     max_gap_seen <- 0
-    for (s in subjects_tg) {
-      s_idx <- which(data[[col_map$subject]] == s)
-      # For crossover data, check within each treatment period separately
-      if (!is.null(col_map$treatment) && col_map$treatment %in% names(data)) {
-        periods <- unique(data[[col_map$treatment]][s_idx])
-        for (per in periods) {
-          per_idx <- s_idx[data[[col_map$treatment]][s_idx] == per]
-          t_sorted <- sort(time_num[per_idx], na.last = NA)
-          if (length(t_sorted) >= 2) {
-            gaps <- diff(t_sorted)
-            gaps <- gaps[gaps > 0]   # ignore duplicate times (caught separately)
-            # Adaptive threshold: multi-day studies (max time > 48 h) use daily
-            # trough sampling with ~24 h intervals. Exact times can be 24.0x h,
-            # triggering a fixed 24 h threshold as a false positive.
-            gap_threshold <- if (max(t_sorted, na.rm = TRUE) > 48) 48 else 24
-            if (any(gaps > gap_threshold, na.rm = TRUE)) {
-              gap_subjects <- c(gap_subjects, as.character(s))
-              max_gap_seen <- max(max_gap_seen, max(gaps, na.rm = TRUE))
-            }
-          }
-        }
-      } else {
-        t_sorted <- sort(time_num[s_idx], na.last = NA)
-        if (length(t_sorted) >= 2) {
-          gaps <- diff(t_sorted)
-          gaps <- gaps[gaps > 0]
-          gap_threshold <- if (max(t_sorted, na.rm = TRUE) > 48) 48 else 24
-          if (any(gaps > gap_threshold, na.rm = TRUE)) {
-            gap_subjects <- c(gap_subjects, as.character(s))
-            max_gap_seen <- max(max_gap_seen, max(gaps, na.rm = TRUE))
-          }
+    for (k in unique(pk_tg$key)) {
+      k_idx <- which(pk_tg$key == k)
+      t_sorted <- sort(time_num[k_idx], na.last = NA)
+      if (length(t_sorted) >= 2) {
+        gaps <- diff(t_sorted)
+        gaps <- gaps[gaps > 0]   # ignore duplicate times (caught separately)
+        # Adaptive threshold: multi-day studies (max time > 48 h) use daily
+        # trough sampling with ~24 h intervals. Exact times can be 24.0x h,
+        # triggering a fixed 24 h threshold as a false positive.
+        gap_threshold <- if (max(t_sorted, na.rm = TRUE) > 48) 48 else 24
+        if (any(gaps > gap_threshold, na.rm = TRUE)) {
+          gap_subjects <- c(gap_subjects, as.character(data[[subj_col]][k_idx[1]]))
+          max_gap_seen <- max(max_gap_seen, max(gaps, na.rm = TRUE))
         }
       }
     }
@@ -249,14 +247,26 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
     blq_pattern <- is_blq_text(conc_char)
     missing_pattern <- !blq_pattern & grepl("^\\s*(NS|N/?A|MISSING|NOT DONE|NR)\\s*$", conc_char,
                                             ignore.case = TRUE)
+    uloq_pattern <- !blq_pattern & !missing_pattern &
+      grepl("^\\s*(>\\s*[0-9.,]+|ULOQ|ALQ|AQL|ABOVE\\s*ULOQ)\\s*$", conc_char, ignore.case = TRUE)
     if (any(missing_pattern)) {
       add("INFO", "Concentration",
           paste(sum(missing_pattern), "entries marked as no sample / missing"),
           paste0("Values found: ", paste(head(unique(conc_char[missing_pattern]), 5), collapse = ", ")),
           "These are treated as missing values, not as BLQ.")
     }
+    if (any(uloq_pattern)) {
+      uloq_ex <- unique(conc_char[uloq_pattern])
+      add("ERROR", "Concentration",
+          paste(sum(uloq_pattern), "above-ULOQ text entries detected (e.g. >ULOQ / ALQ)"),
+          paste0("Values found: ", paste(head(uloq_ex, 5), collapse = ", ")),
+          paste0("Samples above the upper limit of quantification cannot be treated as missing without ",
+                 "underestimating Cmax and AUC (ICH M10). Replace with the validated dilution re-assay ",
+                 "result or handle per the study protocol before analysis."))
+    }
     n_blq_str <- sum(blq_pattern)
-    n_other_str <- sum(!blq_pattern & !missing_pattern & is.na(suppressWarnings(as.numeric(conc_char))) &
+    n_other_str <- sum(!blq_pattern & !missing_pattern & !uloq_pattern &
+                         is.na(suppressWarnings(as.numeric(conc_char))) &
                          !is.na(conc_char) & conc_char != "")
     
     if (n_blq_str > 0) {
@@ -295,7 +305,7 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
     }
     
     if (n_other_str > 0) {
-      bad_conc <- unique(conc_char[!blq_pattern & !missing_pattern &
+      bad_conc <- unique(conc_char[!blq_pattern & !missing_pattern & !uloq_pattern &
                                      is.na(suppressWarnings(as.numeric(conc_char))) &
                                      !is.na(conc_char) & conc_char != ""])
       add("ERROR", "Concentration",
@@ -402,41 +412,62 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
         "Remove or fill in missing subject identifiers.")
   }
   
-  # Observations per subject
-  obs_per_subj <- table(data[[subj_col]])
-  min_obs <- min(obs_per_subj)
-  max_obs <- max(obs_per_subj)
-  
-  sparse_subjects <- names(obs_per_subj[obs_per_subj < 3])
-  if (length(sparse_subjects) > 0) {
-    add("WARNING", "Subjects",
-        paste(length(sparse_subjects), "subjects with < 3 observations"),
-        paste0("Subjects: ", paste(head(sparse_subjects, 5), collapse = ", "),
-               if (length(sparse_subjects) > 5) paste0(" (+ ", length(sparse_subjects)-5, " more)")),
-        "Lambda_z cannot be estimated with fewer than 3 points. These subjects will have incomplete NCA results.")
+  # Observations per profile (Subject x Treatment x Period when mapped; Subject
+  # otherwise). Grouping by Subject alone in crossover/replicate studies hid
+  # sparse individual periods (e.g. 3 samples x 4 periods = 12 rows/subject).
+  pk_s <- profile_key(data, col_map)
+  multi_prof <- length(pk_s$cols) > 1
+  prof_lbl_of <- function(keys) {
+    idx <- match(keys, pk_s$key)
+    if (multi_prof) profile_labels(pk_s$parts[idx, , drop = FALSE]) else as.character(keys)
   }
-  
+  obs_per_prof <- table(pk_s$key)
+  min_obs <- min(obs_per_prof)
+  max_obs <- max(obs_per_prof)
+
+  sparse_lt3 <- names(obs_per_prof[obs_per_prof < 3])
+  if (length(sparse_lt3) > 0) {
+    sl <- prof_lbl_of(sparse_lt3)
+    add("WARNING", "Subjects",
+        paste(length(sparse_lt3), if (multi_prof) "profile(s) with < 3 observations" else "subjects with < 3 observations"),
+        paste0(if (multi_prof) "Profiles: " else "Subjects: ", paste(head(sl, 5), collapse = ", "),
+               if (length(sl) > 5) paste0(" (+ ", length(sl) - 5, " more)")),
+        "Lambda_z cannot be estimated with fewer than 3 points. These profiles will have incomplete NCA results.")
+  }
+
+  sparse_3_4 <- names(obs_per_prof[obs_per_prof >= 3 & obs_per_prof < 5])
+  if (length(sparse_3_4) > 0) {
+    sl5 <- prof_lbl_of(sparse_3_4)
+    add("WARNING", "Subjects",
+        paste(length(sparse_3_4), if (multi_prof) "profile(s) with < 5 observations (3-4 samples)" else "subject(s) with < 5 observations (3-4 samples)"),
+        paste0(if (multi_prof) "Profiles: " else "Subjects: ", paste(head(sl5, 5), collapse = ", "),
+               if (length(sl5) > 5) paste0(" (+ ", length(sl5) - 5, " more)")),
+        "Extravascular terminal slope (lambda_z) needs at least 3 measurable points strictly after Cmax, so profiles with 3-4 samples often cannot estimate half-life or AUCinf.")
+  }
+
   if (min_obs != max_obs) {
     add("INFO", "Subjects",
-        paste0("Unequal observations per subject: ", min_obs, " to ", max_obs),
-        paste("Median:", median(obs_per_subj)),
+        paste0("Unequal observations per ", if (multi_prof) "profile: " else "subject: ", min_obs, " to ", max_obs),
+        paste("Median:", median(obs_per_prof)),
         "Normal for real-world data. Missing samples will be handled automatically.")
   }
-  
-  # Subjects with all-zero or all-NA concentrations, and Tmax = 0 check
-  tmax_zero_subjects <- c()
-  for (s in subjects) {
-    s_idx  <- data[[subj_col]] == s
-    s_conc <- conc_num[s_idx]
-    s_time <- time_num[s_idx]
+
+  # Profiles/subjects with all-zero or all-NA concentrations, and Tmax = 0 check
+  tmax_zero_profiles <- c()
+  for (k in unique(pk_s$key)) {
+    k_idx  <- pk_s$key == k
+    s_conc <- conc_num[k_idx]
+    s_time <- time_num[k_idx]
+    lab    <- prof_lbl_of(k)
+    who    <- if (multi_prof) paste0("Profile '", lab, "' (Subject '", data[[subj_col]][which(k_idx)[1]], "')") else paste0("Subject '", lab, "'")
     if (all(is.na(s_conc))) {
       add("WARNING", "Subjects",
-          paste0("Subject '", s, "' has no measurable concentrations"),
+          paste0(who, " has no measurable concentrations"),
           "All values are NA/missing.",
-          "This subject will have empty NCA results. Consider excluding.")
+          "This profile will have empty NCA results. Consider excluding.")
     } else if (all(s_conc == 0, na.rm = TRUE)) {
       add("WARNING", "Subjects",
-          paste0("Subject '", s, "' has all-zero concentrations"),
+          paste0(who, " has all-zero concentrations"),
           "No drug detected in any sample.",
           "May indicate non-compliance or dosing failure. Review source data.")
     } else {
@@ -447,16 +478,16 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
       if (length(cmax_idx) > 0) {
         tmax_val <- s_time[cmax_idx]
         if (!is.na(tmax_val) && tmax_val == 0) {
-          tmax_zero_subjects <- c(tmax_zero_subjects, as.character(s))
+          tmax_zero_profiles <- c(tmax_zero_profiles, lab)
         }
       }
     }
   }
-  if (length(tmax_zero_subjects) > 0) {
+  if (length(tmax_zero_profiles) > 0) {
     add("WARNING", "Subjects",
-        paste0("Tmax = 0 in ", length(tmax_zero_subjects), " subject(s)"),
-        paste0("Subjects: ", paste(head(tmax_zero_subjects, 5), collapse = ", "),
-               if (length(tmax_zero_subjects) > 5) " ..." else ""),
+        paste0("Tmax = 0 in ", length(tmax_zero_profiles), if (multi_prof) " profile(s)" else " subject(s)"),
+        paste0(if (multi_prof) "Profiles: " else "Subjects: ", paste(head(tmax_zero_profiles, 5), collapse = ", "),
+               if (length(tmax_zero_profiles) > 5) " ..." else ""),
         paste0("Peak concentration at time = 0 is unusual for extravascular dosing ",
                "and may indicate a mislabelled pre-dose sample or that the first ",
                "sample was collected before absorption began. Verify the raw data."))
@@ -595,6 +626,16 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
             paste0("Profiles: ", paste(head(profile_labels(pk$parts[match(varying, pk$key), , drop = FALSE]), 5),
                                        collapse = "; ")),
             "The NCA uses the highest dose of each profile. Check the Dose column, or map a Period column if these are separate administrations.")
+    }
+  }
+
+  if (!is.null(col_map$dose_weight) && col_map$dose_weight %in% names(data)) {
+    wt_vals <- suppressWarnings(as.numeric(data[[col_map$dose_weight]]))
+    if (all(is.na(wt_vals)) || any(is.na(wt_vals) | wt_vals <= 0)) {
+      add("ERROR", "Dose",
+          paste0("Body-weight / BSA column '", col_map$dose_weight, "' has missing, zero or negative values"),
+          paste0("Invalid rows: ", sum(is.na(wt_vals) | wt_vals <= 0)),
+          "Weight-normalised dosing (e.g. mg/kg) multiplies Dose by this column; every row needs a positive value.")
     }
   }
   

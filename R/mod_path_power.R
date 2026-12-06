@@ -245,9 +245,12 @@ path_power_server <- function(id, shared) {
         if (atype == "ntid") {
           tags$p(class = "text-muted small fst-italic",
                  "The FDA NTID method requires a 4-period replicate design.")
-        } else if (atype %in% c("abel", "rsabe")) {
+        } else if (atype == "rsabe") {
           tags$p(class = "text-muted small fst-italic",
-                 "Scaled approaches require a replicate or 3-period design so that ",
+                 "FDA RSABE covers the 3-period partial replicate (2x3x3) and 4-period full replicate (2x2x4) designs.")
+        } else if (atype == "abel") {
+          tags$p(class = "text-muted small fst-italic",
+                 "EMA ABEL requires a replicate design (2x2x3, 2x3x3 or 2x2x4) so that ",
                  "within-subject variability of the Reference can be estimated.")
         } else {
           tags$p(class = "text-muted small fst-italic",
@@ -285,7 +288,7 @@ path_power_server <- function(id, shared) {
             class = "alert alert-light py-2 small mb-0",
             style = "border-left: 3px solid #F39C12;",
             icon("info-circle", class = "text-warning me-1"),
-            tags$strong("Acceptance limits: "), "variable \u2014 widen with Reference CV",
+            tags$strong("Acceptance limits: "), "variable, widen with Reference CV",
             tags$br(),
             tags$span(class = "text-muted",
                       "At CVwR \u2264 30%: 80.00\u2013125.00% \u2022 ",
@@ -301,12 +304,12 @@ path_power_server <- function(id, shared) {
           tags$p(class = "text-muted small fst-italic mt-1 mb-1",
                  "The US FDA\u2019s approach for highly variable drugs (Reference within-subject CV above 30%). ",
                  "Uses a reference-scaling criterion rather than fixed limits. ",
-                 "Requires a replicate or 3-period design."),
+                 "Covers the 2x3x3 partial replicate and 2x2x4 full replicate designs."),
           tags$div(
             class = "alert alert-light py-2 small mb-0",
             style = "border-left: 3px solid #F39C12;",
             icon("info-circle", class = "text-warning me-1"),
-            tags$strong("Acceptance limits: "), "reference-scaled \u2014 no fixed bounds",
+            tags$strong("Acceptance limits: "), "reference-scaled, no fixed bounds",
             tags$br(),
             tags$span(class = "text-muted",
                       "The FDA uses a scaled criterion: the 95% upper confidence bound of the squared log ",
@@ -682,13 +685,15 @@ path_power_server <- function(id, shared) {
 
       r_cur   <- calc_result()
       n_focus <- as.integer(r_cur[["Sample size"]] %||% r_cur$n %||% input$n_subjects %||% 24L)
-      n_max   <- max(200L, 2L * as.integer(ceiling((if (is.finite(n_focus)) max(n_focus + 20L, 40L) else 200L) / 2)))
+      mult    <- if (identical(design, "2x3x3")) 3L else 2L
+      n_max   <- max(if (mult == 3L) 201L else 200L,
+                     mult * as.integer(ceiling((if (is.finite(n_focus)) max(n_focus + 20L, 40L) else 200L) / mult)))
       n_range <- if (atype %in% c("abel", "rsabe", "ntid")) {
-        step <- max(8L, 2L * as.integer(ceiling(n_max / 50)))
-        sort(unique(c(seq(6L, n_max, by = step),
-                      if (is.finite(n_focus) && n_focus >= 4L) n_focus else integer(0))))
+        step <- max(if (mult == 3L) 9L else 8L, mult * as.integer(ceiling(n_max / (25L * mult))))
+        sort(unique(c(seq(2L * mult, n_max, by = step),
+                      if (is.finite(n_focus) && n_focus >= 2L * mult) n_focus else integer(0))))
       } else {
-        seq(4L, n_max, by = 2L)
+        seq(2L * mult, n_max, by = mult)
       }
       powers <- withProgress(message = "Computing power curve...", value = 0, {
         vapply(seq_along(n_range), function(i) {
@@ -749,37 +754,42 @@ path_power_server <- function(id, shared) {
       target_pwr <- if (input$calc_mode == "sample_size")
         pct_to_dec(input$target_power) else 0.80
 
-      # CV range: 10% to 60% in steps, entered internally as decimals
-      cv_seq <- seq(0.10, 0.60, length.out = 13)
+      # CV range: 4% to 30% for NTID, 10% to 60% for ABE/ABEL/RSABE
+      cv_seq <- if (identical(atype, "ntid")) seq(0.04, 0.30, length.out = 14) else seq(0.10, 0.60, length.out = 13)
 
-      results <- lapply(cv_seq, function(cv_val) {
-        tryCatch({
-          r <- switch(atype,
-            "abe"   = sampleN.TOST(alpha = alpha, targetpower = target_pwr,
-                                   theta0 = theta0_dec,
-                                   theta1 = theta1, theta2 = theta2,
-                                   CV = cv_val, design = design,
-                                   method = "exact", print = FALSE),
-            "abel"  = sampleN.scABEL(alpha = alpha, targetpower = target_pwr,
-                                     theta0 = theta0_dec, CV = cv_val,
-                                     design = design, print = FALSE,
-                                     nsims = 1e4, setseed = TRUE),
-            "rsabe" = sampleN.RSABE(alpha = alpha, targetpower = target_pwr,
-                                    theta0 = theta0_dec, CV = cv_val,
-                                    design = design, print = FALSE,
-                                    nsims = 1e4, setseed = TRUE),
-            "ntid"  = {
-              if (is.null(ntid_sampleN)) return(NULL)
-              ntid_sampleN(alpha = alpha, targetpower = target_pwr,
-                           theta0 = theta0_dec, CV = cv_val,
-                           design = design, print = FALSE,
-                           nsims = 1e4, setseed = TRUE)
-            },
-            NULL
-          )
-          if (!is.null(r)) data.frame(CV = cv_val * 100, N = r[["Sample size"]])
-          else NULL
-        }, error = function(e) NULL)
+      results <- withProgress(message = "Computing sensitivity curve...", value = 0, {
+        .with_saved_seed(lapply(seq_along(cv_seq), function(idx) {
+          incProgress(1 / length(cv_seq))
+          cv_val <- cv_seq[idx]
+          cv_pair <- planner_cv(atype, cv_val * 100, cv_val * 100)
+          tryCatch({
+            r <- switch(atype,
+              "abe"   = sampleN.TOST(alpha = alpha, targetpower = target_pwr,
+                                     theta0 = theta0_dec,
+                                     theta1 = theta1, theta2 = theta2,
+                                     CV = cv_val, design = design,
+                                     method = "exact", print = FALSE),
+              "abel"  = sampleN.scABEL(alpha = alpha, targetpower = target_pwr,
+                                       theta0 = theta0_dec, CV = cv_pair,
+                                       design = design, print = FALSE,
+                                       nsims = 1e4, setseed = TRUE),
+              "rsabe" = sampleN.RSABE(alpha = alpha, targetpower = target_pwr,
+                                      theta0 = theta0_dec, CV = cv_pair,
+                                      design = design, print = FALSE,
+                                      nsims = 1e4, setseed = TRUE),
+              "ntid"  = {
+                if (is.null(ntid_sampleN)) return(NULL)
+                ntid_sampleN(alpha = alpha, targetpower = target_pwr,
+                             theta0 = theta0_dec, CV = cv_pair,
+                             design = design, print = FALSE,
+                             nsims = 1e4, setseed = TRUE)
+              },
+              NULL
+            )
+            if (!is.null(r)) data.frame(CV = cv_val * 100, N = r[["Sample size"]])
+            else NULL
+          }, error = function(e) NULL)
+        }))
       })
 
       df <- do.call(rbind, Filter(Negate(is.null), results))
@@ -799,7 +809,7 @@ path_power_server <- function(id, shared) {
     # ---- Text summary -------------------------------------------------------
     output$result_text <- renderPrint({
       req(calc_result())
-      cat("NCA Assistant \u2014 Power & Sample Size Calculation\n")
+      cat("NCA Assistant - Power & Sample Size Calculation\n")
       cat(paste(rep("=", 50), collapse = ""), "\n\n")
       print(calc_result())
       cat("\nSettings used:\n")
@@ -821,12 +831,4 @@ path_power_server <- function(id, shared) {
     })
 
   })
-}
-
-
-# ---------------------------------------------------------------------------
-# Null-coalescing helper (local)
-# ---------------------------------------------------------------------------
-`%||%` <- function(x, y) {
-  if (!is.null(x) && length(x) > 0 && !is.na(x[1])) x else y
 }

@@ -36,14 +36,18 @@ local({
   sys.source(core, envir = parent.frame(2))
 })
 
-# Command line: Rscript adnca_to_flat.R input.csv output.csv NRRLT [PARAMCD]
+# Command line: Rscript adnca_to_flat.R input.csv output.csv NRRLT [PARAMCD] [PCSPEC] [--zero-predose]
 if (!interactive() && sys.nframe() == 0) {
-  args <- commandArgs(trailingOnly = TRUE)
-  if (length(args) < 3) {
-    cat("Usage: Rscript adnca_to_flat.R input.csv output.csv NRRLT|ARRLT|MRRLT [PARAMCD]\n")
+  raw_args <- commandArgs(trailingOnly = TRUE)
+  zero_pd <- "--zero-predose" %in% raw_args
+  pos_args <- setdiff(raw_args, "--zero-predose")
+  if (length(pos_args) < 3) {
+    cat("Usage: Rscript adnca_to_flat.R input.csv output.csv NRRLT|ARRLT|MRRLT [PARAMCD] [PCSPEC] [--zero-predose]\n")
     quit(status = 1)
   }
-  res <- tryCatch(adnca_to_flat(args[1], args[2], time = args[3],
-                                paramcd = if (length(args) >= 4) args[4] else NULL),
+  res <- tryCatch(adnca_to_flat(pos_args[1], pos_args[2], time = pos_args[3],
+                                paramcd = if (length(pos_args) >= 4) pos_args[4] else NULL,
+                                pcspec  = if (length(pos_args) >= 5) pos_args[5] else NULL,
+                                zero_predose = zero_pd),
                   adnca_refusal = function(e) { message(conditionMessage(e)); quit(status = 2) })
 }

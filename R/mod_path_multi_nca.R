@@ -11,7 +11,7 @@ path_multi_nca_ui <- function(id) {
     
     tags$h4(class = "fw-bold mb-1",
             icon("users", class = "text-primary me-2"),
-            "Analyze All Subjects — Batch NCA"),
+            "Analyze All Subjects - Batch NCA"),
     tags$p(class = "text-muted mb-3",
            "Run PK analysis on all subjects at once. Get individual parameters, ",
            "population summary statistics, and exportable results."),
@@ -36,6 +36,11 @@ path_multi_nca_ui <- function(id) {
                           choices = c("Oral / IM / SC (extravascular)" = "extravascular",
                                       "IV Bolus (injected into vein at once)" = "iv_bolus",
                                       "IV Infusion (drip over time)" = "iv_infusion")),
+              selectInput(ns("analyte_role"),
+                          "Analyte role",
+                          choices = c("Parent / administered drug" = "parent",
+                                      "Metabolite (no direct dose; omits CL & V)" = "metabolite"),
+                          selected = "parent"),
               
               # Dose source selector
               radioButtons(ns("dose_source"), "Dose information",
@@ -90,7 +95,7 @@ path_multi_nca_ui <- function(id) {
                           choices = c("Linear-up / Log-down" = "log",
                                       "Linear-up / Linear-down" = "linear")),
               sliderInput(ns("r2adj"),
-                          tagList("Minimum R² for half-life estimation", help_r2adj),
+                          tagList("Minimum R\u00B2 for half-life estimation", help_r2adj),
                           min = 0, max = 1, value = 0.7, step = 0.05),
               lz_rules_ui(ns("lzr")),
               checkboxInput(ns("dose_norm"),
@@ -128,7 +133,8 @@ path_multi_nca_ui <- function(id) {
                   plotlyOutput(ns("spaghetti_plot"), height = "380px")
                 ),
                 card(
-                  card_header("Mean ± SD"),
+                  card_header("Mean \u00B1 SD"),
+                  uiOutput(ns("mean_time_note")),
                   plotlyOutput(ns("mean_plot"), height = "380px")
                 )
               )
@@ -162,6 +168,7 @@ path_multi_nca_ui <- function(id) {
               uiOutput(ns("ss_note")),
               uiOutput(ns("replicate_note")),
               DTOutput(ns("summary_table")),
+              uiOutput(ns("dose_prop_ui")),
               hr(),
               plotlyOutput(ns("boxplot"), height = "350px")
             ),
@@ -323,7 +330,7 @@ path_multi_nca_server <- function(id, shared) {
     pauc_notes    <- reactiveVal(character(0))
 
     clear_result_on_change(
-      reactive(list(input$admin_route, input$dose, input$inf_dur, input$is_ss, input$tau, input$ctau_window,
+      reactive(list(input$admin_route, input$analyte_role, input$dose, input$inf_dur, input$is_ss, input$tau, input$ctau_window,
                     input$dose_unit, input$time_unit, input$conc_unit, input$trap_method,
                     input$r2adj, input$mw, input$dose_norm, input$dose_source, pauc_spec(), lzr())),
       has_result = function() !is.null(nca_result()), clear = function() nca_result(NULL),
@@ -332,18 +339,20 @@ path_multi_nca_server <- function(id, shared) {
     # Run NCA
     observeEvent(input$run_nca, {
       req(shared$pk_data, shared$col_map)
+      is_metab <- identical(input$analyte_role, "metabolite")
       
       # Determine dose
       use_data_dose <- (input$dose_source == "from_data" &&
                         !is.null(shared$col_map$dose))
       
-      if (!use_data_dose) {
+      if (!use_data_dose && (!is_metab || isTRUE(input$dose_norm))) {
         if (is.null(input$dose) || is.na(input$dose) || input$dose <= 0) {
           showNotification("Please enter a valid dose (greater than 0).",
                            type = "error", duration = NULL)
           return()
         }
       }
+      eff_single_dose <- if (!is.null(input$dose) && !is.na(input$dose) && input$dose > 0) input$dose else 1
       
       if (input$admin_route == "iv_infusion" &&
           (is.null(input$inf_dur) || is.na(input$inf_dur) || input$inf_dur <= 0)) {
@@ -364,7 +373,8 @@ path_multi_nca_server <- function(id, shared) {
       }
       settings <- list(
         admin_route       = input$admin_route,
-        dose              = if (use_data_dose) NA else input$dose,
+        analyte_role      = input$analyte_role %||% "parent",
+        dose              = if (use_data_dose) NA else eff_single_dose,
         infusion_duration = ifelse(input$admin_route == "iv_infusion",
                                    input$inf_dur, 0),
         is_steady_state   = input$is_ss,
@@ -397,10 +407,14 @@ path_multi_nca_server <- function(id, shared) {
       if (use_data_dose) {
         dose_vec <- suppressWarnings(dose_by_profile(shared$pk_data, shared$col_map))
         if (any(!is.finite(dose_vec) | dose_vec <= 0)) {
-          showNotification(
-            "Some subjects have missing or zero dose values. Check the Dose column in your data.",
-            type = "error", duration = NULL)
-          return()
+          if (is_metab && !isTRUE(input$dose_norm)) {
+            dose_vec[!is.finite(dose_vec) | dose_vec <= 0] <- 1
+          } else {
+            showNotification(
+              "Some subjects have missing or zero dose values. Check the Dose column in your data.",
+              type = "error", duration = NULL)
+            return()
+          }
         }
         # One dose per profile (subject x treatment x period), matched by profile
         # key in run_nca(); a subject may get different doses in different periods
@@ -435,9 +449,14 @@ path_multi_nca_server <- function(id, shared) {
           showNotification("Partial AUCs: see the notes above the results.", type = "warning", duration = 8)
 
         # A pre-dose concentration above 5% of Cmax (single dose), as the
-        # bioequivalence checks report it
-        if (!isTRUE(settings$is_steady_state))
-          nca_warnings <- c(nca_warnings, predose_above_5pct_note(shared$pk_data, shared$col_map, verdict = FALSE))
+        # bioequivalence checks report it (check unexcluded data when exclusions exist)
+        if (!isTRUE(settings$is_steady_state)) {
+          pd_note <- if (nrow(active_exclusions(shared$exclusions)) > 0)
+            predose_above_5pct_note(data_without_exclusions(shared), shared$col_map, verdict = FALSE)
+          else
+            predose_above_5pct_note(shared$pk_data, shared$col_map, verdict = FALSE)
+          nca_warnings <- c(nca_warnings, pd_note)
+        }
 
         # Store and surface any degenerate-profile exclusions
         if (length(nca_warnings) > 0) {
@@ -541,6 +560,24 @@ path_multi_nca_server <- function(id, shared) {
       ggplotly(p)
     })
     
+    # Mean plot warning when sampling times differ across profiles (actual unbinned times)
+    output$mean_time_note <- renderUI({
+      req(shared$pk_data, shared$col_map)
+      d <- shared$pk_data; cm <- shared$col_map
+      excl_p <- resolve_exclusions(d, cm, shared$exclusions)$profiles
+      d <- d[!(profile_key(d, cm)$key %in% excl_p) & !is.na(d[[cm$conc]]) & !is.na(d[[cm$time]]), , drop = FALSE]
+      if (nrow(d) == 0) return(NULL)
+      chk <- data.frame(
+        .time    = suppressWarnings(as.numeric(d[[cm$time]])),
+        .conc    = suppressWarnings(as.numeric(d[[cm$conc]])),
+        .profile = profile_group(d, cm)
+      )
+      msg <- viz_exact_time_note(chk)
+      if (is.null(msg)) return(NULL)
+      tags$div(class = "alert alert-warning py-1 small m-2 mb-0",
+               icon("triangle-exclamation", class = "me-1"), msg)
+    })
+
     # Mean plot
     output$mean_plot <- renderPlotly({
       req(shared$pk_data, shared$col_map)
@@ -560,7 +597,7 @@ path_multi_nca_server <- function(id, shared) {
         geom_line(linewidth = 0.8) +
         geom_point(size = 2.5) +
         labs(colour = NULL) +
-        labs(x = paste0("Time (", input$time_unit, ")"), y = "Mean ± SD") +
+        labs(x = paste0("Time (", input$time_unit, ")"), y = "Mean \u00B1 SD") +
         theme_minimal(base_size = 11)
       ggplotly(p)
     })
@@ -653,34 +690,83 @@ path_multi_nca_server <- function(id, shared) {
         "reference (CV", tags$sub("wR"), "), use the Bioequivalence path.")
     })
 
+    summary_key_cols <- function(r, is_ss) {
+      base_k <- if (isTRUE(is_ss)) {
+        c("CMAX","TMAX","AUCTAU","CAVG","CMIN_SS","CTAU_SS","FLUCTP","LAMZHL","LAMZ","CLFO","CLO")
+      } else {
+        c("CMAX","TMAX","AUCLST","AUCIFO","LAMZHL","LAMZ","CLFO","VZFO","CLO","VZO")
+      }
+      unique(c(intersect(base_k, names(r)),
+               intersect(c("CMAX_DN", "AUCLST_DN", "AUCIFO_DN", "AUCTAU_DN", "CAVG_DN", "CMIN_SS_DN", "CTAU_SS_DN"), names(r)),
+               partial_auc_cols(names(r)),
+               grep("^(AUC|CMAX)_.*_DN$", names(r), value = TRUE)))
+    }
+
     # Summary stats
     output$summary_table <- renderDT({
       req(nca_result())
       r <- nca_result()
-      
-      if (isTRUE(input$is_ss)) {
-        # At steady state: AUC over the dosing interval and its derived parameters
-        key <- intersect(c("CMAX","TMAX","AUCTAU","CAVG","CMIN_SS","CTAU_SS","FLUCTP","LAMZHL","CLFO","CLO"), names(r))
-      } else {
-        key <- intersect(c("CMAX","TMAX","AUCLST","AUCIFO","LAMZHL","LAMZ","CLFO","VZFO","CLO","VZO"), names(r))
-      }
-      key <- c(key, intersect(c("CMAX_DN", "AUCLST_DN", "AUCIFO_DN", "AUCTAU_DN", "CAVG_DN"), names(r)), partial_auc_cols(names(r)))
+      key <- summary_key_cols(r, isTRUE(input$is_ss))
       if (length(key) == 0) return(NULL)
       group <- if ("Treatment" %in% names(r)) "Treatment" else NULL
       summ <- summarize_pk_params(r, key, group_col = group)
       summ <- rename_summary_columns(summ)
       
-      
       datatable(summ, options = list(scrollX = TRUE, dom = "t"),
                 rownames = FALSE, class = "compact stripe hover") %>%
         formatSignif(columns = 3:ncol(summ), digits = 4)
+    })
+
+    # Exploratory Smith (2000) power-model dose proportionality when >= 3 distinct doses exist
+    output$dose_prop_ui <- renderUI({
+      req(nca_result())
+      st <- shared$nca_settings
+      if (is.null(st) || length(st$dose) <= 1L) return(NULL)
+      dp <- dose_proportionality_table(nca_result(), st$dose)
+      if (is.null(dp) || nrow(dp) == 0L) return(NULL)
+      t_rows <- lapply(seq_len(nrow(dp)), function(i) {
+        rw <- dp[i, ]
+        tags$tr(
+          tags$td(rw$Parameter),
+          tags$td(rw$N),
+          tags$td(paste0(rw$Dose_Levels, " (", rw$Dose_Ratio, "x)")),
+          tags$td(tags$strong(sprintf("%.3f", rw$Slope_beta))),
+          tags$td(sprintf("[%.3f, %.3f]", rw$CI_90_Lower, rw$CI_90_Upper)),
+          tags$td(sprintf("[%.3f, %.3f]", rw$Smith_Lower, rw$Smith_Upper)),
+          tags$td(sprintf("%.3f", rw$R2)),
+          tags$td(rw$Conclusion)
+        )
+      })
+      card(
+        class = "mt-3 border-secondary",
+        card_header(class = "py-2 small fw-semibold",
+                    "Exploratory Dose Proportionality (Power Model: ln(PK) = alpha + beta * ln(Dose))"),
+        card_body(
+          class = "py-2 small",
+          tags$p(class = "text-muted mb-2",
+                 "Fitted across unexcluded profiles with positive exposure and at least three distinct doses ",
+                 "(Smith et al., Pharm Res 2000;17:1278-1283; ordinary least squares across profiles, exploratory when subjects contribute multiple doses)."),
+          tags$div(
+            class = "table-responsive",
+            tags$table(
+              class = "table table-sm table-striped mb-0",
+              tags$thead(tags$tr(
+                tags$th("Parameter"), tags$th("N"), tags$th("Doses (ratio)"),
+                tags$th("Slope beta"), tags$th("90% CI"), tags$th("Smith critical range"),
+                tags$th("R\u00B2"), tags$th("Assessment")
+              )),
+              tags$tbody(t_rows)
+            )
+          )
+        )
+      )
     })
     
     # Boxplot
     output$boxplot <- renderPlotly({
       req(nca_result())
       r <- nca_result()
-      r <- r[!(r$EXCL %in% 1), , drop = FALSE]
+      if ("EXCL" %in% names(r)) r <- r[!(r$EXCL %in% 1), , drop = FALSE]
       key <- intersect(c("CMAX","AUCLST","AUCIFO","LAMZHL"), names(r))
       if (length(key) == 0) return(plotly_empty())
       has_trt <- "Treatment" %in% names(r)
@@ -953,8 +1039,7 @@ path_multi_nca_server <- function(id, shared) {
         r <- nca_result()
         add_cdisc_code_sheet(wb, names(r)[vapply(r, is.numeric, logical(1))],
                              input$admin_route, isTRUE(input$is_ss))
-        key <- c(intersect(if (isTRUE(input$is_ss)) c("CMAX","TMAX","AUCTAU","CAVG","CMIN_SS","CTAU_SS","FLUCTP","LAMZHL","CLFO","CLO") else c("CMAX","TMAX","AUCLST","AUCIFO","LAMZHL","CLFO","VZFO","CLO","VZO"), names(r)),
-                 partial_auc_cols(names(r)))
+        key <- summary_key_cols(r, isTRUE(input$is_ss))
         if (length(key)>0) {
           addWorksheet(wb, "Summary_Statistics")
           writeData(wb, "Summary_Statistics", rename_summary_columns(summarize_pk_params(r, key, group_col = if ("Treatment" %in% names(r)) "Treatment" else NULL)))
@@ -964,7 +1049,7 @@ path_multi_nca_server <- function(id, shared) {
       }
     )
     
-    # Analysis Record panel — appears once NCA has been run
+    # Analysis Record panel - appears once NCA has been run
     output$record_panel <- renderUI({
       req(nca_result())
       analysis_record_ui(
@@ -988,14 +1073,14 @@ path_multi_nca_server <- function(id, shared) {
         
         withProgress(message = "Generating analysis record...", value = 0.3, {
           r <- nca_result()
-          key <- c(intersect(if (isTRUE(input$is_ss)) c("CMAX","TMAX","AUCTAU","CAVG","CMIN_SS","CTAU_SS","FLUCTP","LAMZHL","CLFO","CLO") else c("CMAX","TMAX","AUCLST","AUCIFO","LAMZHL","CLFO","VZFO","CLO","VZO"), names(r)),
-                   partial_auc_cols(names(r)))
+          key <- summary_key_cols(r, isTRUE(input$is_ss))
           summ <- if (length(key) > 0) summarize_pk_params(r, key, group_col = if ("Treatment" %in% names(r)) "Treatment" else NULL) else NULL
           
           settings <- shared$nca_settings
           if (is.null(settings)) {
             settings <- list(
-              admin_route = input$admin_route, dose = input$dose,
+              admin_route = input$admin_route, analyte_role = input$analyte_role %||% "parent",
+              dose = input$dose,
               infusion_duration = 0, is_steady_state = isTRUE(input$is_ss), tau = input$tau, ctau_window = input$ctau_window,
               dose_unit = input$dose_unit, time_unit = input$time_unit,
               conc_unit = input$conc_unit, trap_method = input$trap_method,
@@ -1012,6 +1097,7 @@ path_multi_nca_server <- function(id, shared) {
           
           # Fallback: save shared$raw_data to temp file
           fallback_dir <- NULL; copy_note <- NULL
+          on.exit(if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE), add = TRUE)
           if (is.null(original_path) || !file.exists(original_path)) {
             copy_note <- fallback_copy_note(original_name)
             original_path <- fallback_copy_path(original_name)
@@ -1047,7 +1133,6 @@ path_multi_nca_server <- function(id, shared) {
           gxp_record_done(file, record_file_name(), "batch_nca", input$record_study, rec_out,
                           data_sha256 = gxp_data_sha256(shared$study_info))
           notify_reproduction(rec_out)
-          if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE)
         })
       }
     )

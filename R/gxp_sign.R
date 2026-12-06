@@ -14,6 +14,8 @@ GXP_EVENT_LABEL <- c(
   trail_created = "Audit trail created", app_started = "App started", app_stopped = "App stopped",
   login_ok = "Signed in", login_failed = "Sign-in failed", login_locked = "Sign-in refused: account locked",
   session_end = "Signed out", data_loaded = "Loaded data", analysis_run = "Ran an analysis",
+  exclusion_added = "Added an exclusion", exclusion_restored = "Restored an exclusion",
+  exclusion_imported = "Loaded exclusions from a file",
   record_created = "Created a record", export_downloaded = "Downloaded results",
   record_downloaded = "Downloaded a stored record", record_verified = "Checked a record file",
   record_signed = "Signed a record", signature_failed = "Signature refused",
@@ -27,14 +29,16 @@ GXP_EVENT_LABEL <- c(
 # Plain-language label of one entry (the codes stay in the CSV export)
 gxp_event_label <- function(event, object, details) {
   d <- tryCatch(jsonlite::fromJSON(details), error = function(e) list())
-  base <- .or(GXP_EVENT_LABEL[event], event)
+  base <- if (!is.na(event) && event %in% names(GXP_EVENT_LABEL)) GXP_EVENT_LABEL[[event]] else as.character(event)
   if (identical(event, "data_loaded") && identical(d$source, "typed in")) return("Typed in data")
   if (identical(event, "record_signed"))
     return(if (identical(d$meaning, "review_rejected")) "Rejected a record" else "Approved a record")
   if (identical(event, "analysis_run")) {
-    what <- c(single_nca = "one subject", multi_nca = "all subjects", be_nca = "bioequivalence, NCA step",
-              be = "bioequivalence")[.or(d$path, "")]
-    return(paste0("Ran an analysis (", .or(what, .or(object, "")),
+    path_map <- c(single_nca = "one subject", multi_nca = "all subjects",
+                  be_nca = "bioequivalence, NCA step", be = "bioequivalence")
+    p_key <- .or(d$path, "")
+    what <- if (p_key %in% names(path_map)) path_map[[p_key]] else .or(object, "")
+    return(paste0("Ran an analysis (", what,
                   if (identical(d$trigger, "half-life override")) ", half-life override" else "", ")"))
   }
   if (identical(event, "export_downloaded")) return(paste0("Downloaded results (", toupper(.or(d$format, "")), ")"))
@@ -58,7 +62,7 @@ gxp_records <- function(tr = audit_read(), store = tryCatch(gxp_store_read(), er
     sg <- tr[tr$event == "record_signed" & tr$sha256 %in% cr$sha256[i], ]
     d <- det[[i]]
     rev <- if (nrow(sg) > 0) sg[nrow(sg), ] else NULL
-    meaning <- if (!is.null(rev)) jsonlite::fromJSON(rev$details)$meaning else NA
+    meaning <- if (!is.null(rev)) jsonlite::fromJSON(rev$details)$meaning else NA_character_
     status <- if (!isTRUE(d$queued)) "Stored" else if (is.null(rev)) "Awaiting review" else
       if (identical(meaning, "review_rejected")) "Rejected" else "Approved"
     data.frame(sha = cr$sha256[i], name = cr$object[i], type = .or(d$record_type, NA),
@@ -66,8 +70,10 @@ gxp_records <- function(tr = audit_read(), store = tryCatch(gxp_store_read(), er
                author_name = printed(cr$user[i]), author_role = cr$role[i],
                reproduction = .or(d$reproduction, NA), queued = isTRUE(d$queued),
                data_sha = .or(d$data_sha256, NA), status = status,
-               reviewer = if (!is.null(rev)) rev$user else NA,
-               reviewer_name = if (!is.null(rev)) printed(rev$user) else NA,
+               reviewer = if (!is.null(rev)) rev$user else NA_character_,
+               reviewer_name = if (!is.null(rev)) printed(rev$user) else NA_character_,
+               reviewed_utc = if (!is.null(rev)) rev$time_utc else NA_character_,
+               review_meaning = meaning,
                stringsAsFactors = FALSE)
   })
   do.call(rbind, rows)
@@ -238,12 +244,15 @@ gxp_sign_server <- function(input, output, session) {
     tagList(
       tags$p(tags$strong(r$name), tags$br(), tags$span(class = paste("badge", status_class), r$status)),
       tags$table(class = "table table-sm small", tags$tbody(
-        tags$tr(tags$th("Type"), tags$td(.or(GXP_TYPE_LABEL[r$type], r$type))),
+        tags$tr(tags$th("Type"), tags$td(if (!is.na(r$type) && r$type %in% names(GXP_TYPE_LABEL)) GXP_TYPE_LABEL[[r$type]] else r$type)),
         tags$tr(tags$th("Study"), tags$td(ifelse(is.na(r$study), "", r$study))),
         tags$tr(tags$th("Created"), tags$td(paste0(r$created, " (UTC), ", r$author_name, " (", r$author, ")"))),
         tags$tr(tags$th("Reproduction"), tags$td(ifelse(is.na(r$reproduction), "", r$reproduction))),
         tags$tr(tags$th("SHA-256"), tags$td(tags$code(substr(r$sha, 1, 16)), "\u2026")),
-        if (signed) tags$tr(tags$th("Review"), tags$td(paste0(r$status, " by ", r$reviewer_name, " (", r$reviewer, ")"))))),
+        if (signed) tags$tr(tags$th("Review"), tags$td(paste0(r$status, " by ", r$reviewer_name, " (", r$reviewer, ")"))),
+        if (signed && !is.na(r$reviewed_utc)) tags$tr(tags$th("Signed (UTC)"), tags$td(paste0(r$reviewed_utc, " (UTC)"))),
+        if (signed && !is.na(r$review_meaning) && r$review_meaning %in% names(GXP_MEANING))
+          tags$tr(tags$th("Meaning"), tags$td(GXP_MEANING[[r$review_meaning]])))),
       if (signed) gxp_validity_line(r$sha)
       else if (!gxp_record_valid(r$sha)) tags$p(class = "small text-danger fw-bold", "The stored copy no longer matches its SHA-256."),
       if (!is.null(hist) && isTRUE(hist$typed))
@@ -382,9 +391,19 @@ gxp_sign_server <- function(input, output, session) {
     cfg <- gxp_config()
     if (!isTRUE(shinymanager::check_credentials(cfg$users, passphrase = cfg$key)(me, input$gxp_sign_pwd)$result))
       return(fail("password"))
+    target_sha <- r$sha
+    sign_precheck <- function(con) {
+      already <- DBI::dbGetQuery(
+        con,
+        "SELECT count(*) AS n FROM trail WHERE entry LIKE ? AND entry LIKE '%\"event\":\"record_signed\"%'",
+        params = list(paste0('%"sha256":"', target_sha, '"%'))
+      )$n
+      if (length(already) == 1L && !is.na(already) && already > 0L) stop("already_signed", call. = FALSE)
+    }
     if (!gxp_guard("record_signed", object = r$name, sha256 = r$sha,
                    reason = if (nzchar(reason)) reason else NULL,
-                   details = list(meaning = meaning, printed_name = gxp_user(session)$name))) return()
+                   details = list(meaning = meaning, printed_name = gxp_user(session)$name),
+                   precheck = sign_precheck)) return()
     removeModal()
     showNotification(if (meaning == "review_approved") "Record approved. The signature sheet is available."
                      else "Record rejected. The signature sheet is available.", type = "message")
@@ -399,7 +418,7 @@ gxp_sign_server <- function(input, output, session) {
     if (nrow(hits) == 0) return(tags$p(class = "small text-danger", "No record with this SHA-256 exists in this audit trail.",
                                        tags$br(), tags$code(sha)))
     r <- gxp_records(tr, store()); r <- r[r$sha == sha, ]
-    tagList(tags$p(class = "small", tags$strong(r$name), " \u2014 ", r$status, tags$br(), tags$code(sha)),
+    tagList(tags$p(class = "small", tags$strong(r$name), " - ", r$status, tags$br(), tags$code(sha)),
             if (r$status %in% c("Approved", "Rejected")) gxp_validity_line(sha),
             tags$ul(class = "small", lapply(seq_len(nrow(hits)), function(k)
               tags$li(paste0(hits$time_utc[k], " (UTC) ",
@@ -479,28 +498,36 @@ gxp_sign_server <- function(input, output, session) {
       if (length(c(v$errors, v$warnings))) tags$ul(lapply(c(v$errors, v$warnings), tags$li))))
   })
   output$gxp_trail_csv <- downloadHandler(
-    filename = function() paste0("audit_trail_", format(Sys.time(), "%Y%m%d-%H%M%S"), ".csv"),
+    filename = function() paste0("audit_trail_", format(Sys.time(), "%Y%m%d-%H%M%S", tz = "UTC"), ".csv"),
     content = function(file) {
       req(can_see_all())
       tr <- filtered(); v <- audit_verify(); h <- audit_head()
       if (!gxp_guard("trail_exported", details = list(rows = nrow(tr), intact = v$intact, head_seq = h$seq)))
         stop("The export was stopped because it could not be recorded in the audit trail.", call. = FALSE)
+      out_df <- tr[order(tr$seq), , drop = FALSE]
+      for (cn in names(out_df)) {
+        if (is.character(out_df[[cn]])) {
+          bad <- !is.na(out_df[[cn]]) & grepl("^[-=+@\t\r]", out_df[[cn]])
+          out_df[[cn]][bad] <- paste0("'", out_df[[cn]][bad])
+        }
+      }
       con <- file(file, "w", encoding = "UTF-8")
+      on.exit(try(close(con), silent = TRUE), add = TRUE)
       writeLines(c(sprintf("# NCA Assistant audit trail, %s; exported %s (UTC) by %s", gxp_config()$org, gxp_utc_now(), me),
                    sprintf("# Verification: %s, %d entries; head %s %s", if (v$intact) "intact" else "NOT INTACT", v$n, h$seq, h$hash)), con)
-      utils::write.csv(tr[order(tr$seq), ], con, row.names = FALSE)
-      close(con)
+      utils::write.csv(out_df, con, row.names = FALSE)
     })
 
   # ---- Signed trail review (reviewers) ----
   observeEvent(input$gxp_trail_review, {
     req(can_review())
-    lr <- last_review(); tr <- trail()
+    lr <- last_review(); tr <- trail(); h_open <- audit_head()
     from <- if (is.null(lr)) tr$time_utc[1] else lr$time_utc
     session$userData$gxp_review_period <- c(from = from, to = gxp_utc_now())
+    session$userData$gxp_review_head <- h_open
     showModal(modalDialog(title = "Sign trail review",
-      tags$p(tags$strong(sprintf("I have reviewed the audit trail from %s to %s.", substr(from, 1, 16),
-                                 substr(session$userData$gxp_review_period[["to"]], 1, 16)))),
+      tags$p(tags$strong(sprintf("I have reviewed the audit trail from %s to %s (up to entry %s).", substr(from, 1, 16),
+                                 substr(session$userData$gxp_review_period[["to"]], 1, 16), h_open$seq))),
       tags$div(class = "mb-2", tags$label(`for` = "gxp_rev_user", class = "form-label", "User ID"),
                tags$input(id = "gxp_rev_user", type = "text", class = "form-control", autocomplete = "off")),
       gxp_password_field("gxp_rev_pwd", "Password"), uiOutput("gxp_rev_msg"),
@@ -530,7 +557,8 @@ gxp_sign_server <- function(input, output, session) {
     if (!gxp_has_role_now(me, "reviewer", st)) return(msg("Only a reviewer can sign; your reviewer role has been removed."))
     cfg <- gxp_config()
     if (!isTRUE(shinymanager::check_credentials(cfg$users, passphrase = cfg$key)(me, input$gxp_rev_pwd)$result)) return(fail("password"))
-    p <- session$userData$gxp_review_period; h <- audit_head()
+    p <- session$userData$gxp_review_period
+    h <- .or(session$userData$gxp_review_head, audit_head())
     if (!gxp_guard("trail_reviewed", details = list(from = p[["from"]], to = p[["to"]], head_seq = h$seq, head_hash = h$hash,
                                                    printed_name = gxp_user(session)$name))) return()
     removeModal(); showNotification("Your review of the audit trail has been recorded.", type = "message")
@@ -544,12 +572,15 @@ gxp_sign_server <- function(input, output, session) {
   output$gxp_exceptions <- renderUI({
     req(can_see_all())
     ex <- gxp_exceptions(trail(), records())
+    max_show <- 200L
     tagList(lapply(names(ex), function(k) {
       x <- ex[[k]]
       tags$div(class = "mt-3",
         tags$p(class = "fw-semibold mb-1", k, tags$span(class = paste("badge ms-1", if (nrow(x) > 0) "bg-warning" else "bg-light text-dark"), nrow(x))),
+        if (nrow(x) > max_show) tags$p(class = "small text-danger mb-1",
+          sprintf("Showing the %d most recent of %d entries. Export CSV on All entries to inspect the full list.", max_show, nrow(x))),
         if (nrow(x) > 0) tags$table(class = "table table-sm small", tags$thead(tags$tr(lapply(names(x), tags$th))),
-                                    tags$tbody(lapply(seq_len(min(nrow(x), 50)), function(i) tags$tr(lapply(x[i, ], function(v) tags$td(as.character(v))))))))
+                                    tags$tbody(lapply(seq_len(min(nrow(x), max_show)), function(i) tags$tr(lapply(x[i, ], function(v) tags$td(as.character(v))))))))
     }))
   })
 }
@@ -560,7 +591,7 @@ gxp_users_overview <- function(store, tr) {
   cr <- store$credentials
   status <- vapply(cr$user, function(u) {
     e <- cr$expire[cr$user == u]
-    if (length(e) == 1 && !is.na(e) && nzchar(e) && as.Date(e) < Sys.Date()) "deactivated"
+    if (length(e) == 1 && !is.na(e) && nzchar(e) && as.Date(e) < gxp_utc_today()) "deactivated"
     else if (gxp_is_locked(u, store, tr)) "locked" else "active"
   }, "")
   when <- function(u, ev) { x <- tr$time_utc[tr$object %in% u & tr$event == ev]; if (length(x)) substr(x[length(x)], 1, 16) else "" }
@@ -579,15 +610,19 @@ gxp_users_overview <- function(store, tr) {
 
 #' The fixed exception queries of the handover (Part A, A.6)
 gxp_exceptions <- function(tr, recs = gxp_records(tr)) {
-  # The same plain-language events as All entries, with the reason given
-  pick <- function(x) data.frame(Seq = x$seq, Time_UTC = substr(x$time_utc, 1, 19), User = x$user,
-                                 Event = if (nrow(x)) unname(mapply(gxp_event_label, x$event, x$object, x$details)) else character(0),
-                                 Object = x$object, Reason = ifelse(is.na(x$reason), "", x$reason),
-                                 Details = substr(x$details, 1, 120), stringsAsFactors = FALSE)
+  # The same plain-language events as All entries, with the reason given (newest first)
+  pick <- function(x) {
+    if (nrow(x) > 1L) x <- x[order(x$seq, decreasing = TRUE), , drop = FALSE]
+    data.frame(Seq = x$seq, Time_UTC = substr(x$time_utc, 1, 19), User = x$user,
+               Event = if (nrow(x)) unname(mapply(gxp_event_label, x$event, x$object, x$details)) else character(0),
+               Object = x$object, Reason = ifelse(is.na(x$reason), "", x$reason),
+               Details = substr(x$details, 1, 120), stringsAsFactors = FALSE)
+  }
   runs <- tr[tr$event == "analysis_run" & !is.na(tr$sha256), ]
-  rec_data <- if (nrow(recs) > 0) recs$data_sha else character(0)
+  # Only queued analysis records (not unqueued figure exports) satisfy an analysis_run
+  rec_data <- if (nrow(recs) > 0) recs$data_sha[recs$queued %in% TRUE] else character(0)
   # Per record: the runs on its data before it was created (as the review panel shows them)
-  multi <- if (nrow(recs) > 0) do.call(rbind, lapply(which(!is.na(recs$data_sha)), function(i) {
+  multi <- if (nrow(recs) > 0) do.call(rbind, lapply(which(!is.na(recs$data_sha) & (recs$queued %in% TRUE)), function(i) {
     n <- sum(runs$sha256 == recs$data_sha[i] & runs$time_utc <= recs$created[i])
     if (n > 1) data.frame(Record = recs$name[i], Data_SHA256 = substr(recs$data_sha[i], 1, 16),
                           Runs_before_record = n, stringsAsFactors = FALSE)
@@ -602,6 +637,7 @@ gxp_exceptions <- function(tr, recs = gxp_records(tr)) {
     strip <- function(x) { d <- jsonlite::fromJSON(x); d$host <- NULL; jsonlite::toJSON(d, auto_unbox = TRUE) }
     if (!identical(strip(tr$details[starts[k - 1]]), strip(tr$details[starts[k]]))) pick(tr[starts[k], ])
   }))
+  if (!is.null(cfg_diff) && nrow(cfg_diff) > 1L) cfg_diff <- cfg_diff[order(cfg_diff$Seq, decreasing = TRUE), , drop = FALSE]
   clock <- which(c(FALSE, tr$time_utc[-1] < tr$time_utc[-nrow(tr)]))
   parse_hm <- function(s, def) {
     m <- regmatches(s, regexec("^\\s*(\\d{1,2})(?::(\\d{2}))?\\s*$", s))[[1]]

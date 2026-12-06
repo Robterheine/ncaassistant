@@ -383,16 +383,17 @@ summarize_pk_params <- function(data, params, group_col = NULL) {
       ))
     }
     
+    is_time_discrete <- grepl("^(TMAX|TLAG|CTAU_TIME|LAMZNPT)$|^TMAX_", p)
     pos <- vals[vals > 0]
-    geo_mean <- if (length(pos) >= 2) exp(mean(log(pos))) else NA
-    geo_cv   <- if (length(pos) >= 2) sqrt(exp(sd(log(pos))^2) - 1) * 100 else NA
+    geo_mean <- if (!is_time_discrete && all(vals > 0) && length(pos) >= 1L) exp(mean(log(pos))) else NA_real_
+    geo_cv   <- if (!is_time_discrete && all(vals > 0) && length(pos) >= 2L) sqrt(exp(sd(log(pos))^2) - 1) * 100 else NA_real_
     
     data.frame(
       Parameter  = p,
       N          = n,
       N_Flagged  = lz_flagged_n(data, p),
-      Geo_Mean   = ifelse(all(vals > 0), geo_mean, NA),
-      Geo_CV_pct = ifelse(all(vals > 0), geo_cv, NA),
+      Geo_Mean   = geo_mean,
+      Geo_CV_pct = geo_cv,
       Median     = median(vals),
       Q25        = unname(quantile(vals, 0.25)),
       Q75        = unname(quantile(vals, 0.75)),
@@ -474,6 +475,17 @@ add_units_to_labels <- function(labels, dose_unit = "mg", time_unit = "h", conc_
     labels[i] <- paste0(labels[i], " (", u, ")")
   }
   labels
+}
+
+#' Return the display unit string for one or more NCA parameter codes
+parameter_unit <- function(params, dose_unit = "mg", time_unit = "h", conc_unit = "ng/mL") {
+  vapply(params, function(p) {
+    if (p %in% c("AUCPEO", "AUCPEP", "AUMCPEO", "AUMCPEP", "AUCPBEO", "AUCPBEP", "AUCTAU_PCTEXT", "FLUCTP"))
+      return("%")
+    lab <- friendly_name(p)
+    with_u <- add_units_to_labels(lab, dose_unit = dose_unit, time_unit = time_unit, conc_unit = conc_unit)
+    if (identical(with_u, lab)) "" else sub(paste0("^", gsub("([\\(\\)\\[\\]\\+\\*\\?\\.\\^\\$])", "\\\\\\1", lab), " \\((.*)\\)$"), "\\1", with_u)
+  }, character(1))
 }
 
 #' Get available PowerTOST designs as a named list for selectInput
@@ -924,4 +936,76 @@ safe_excel_sheet_name <- function(base, existing = character(0)) {
     k <- k + 1L
   }
   cand
+}
+
+#' Null / empty / scalar-NA coalescing helper (safe on R >= 4.1 and on lists/data.frames)
+`%||%` <- function(x, y) {
+  if (is.null(x) || length(x) == 0L || (is.atomic(x) && length(x) == 1L && is.na(x))) y else x
+}
+
+#' Exploratory power-model dose proportionality (Smith et al., Pharm Res 2000;17:1278-83)
+#'
+#' Fits ln(PK) = alpha + beta * ln(Dose) across unexcluded profiles when at
+#' least three distinct positive doses exist. Reports beta, its 90% confidence
+#' interval, R-squared, the dose ratio r = D_max / D_min, and the Smith/Hummel
+#' critical interval [1 + ln(0.80)/ln(r), 1 + ln(1.25)/ln(r)].
+dose_proportionality_table <- function(nca_res, doses,
+                                       params = c("CMAX", "AUCLST", "AUCIFO", "AUCTAU"),
+                                       conf_level = 0.90) {
+  if (is.null(nca_res) || !is.data.frame(nca_res) || nrow(nca_res) < 3L || length(doses) <= 1L)
+    return(NULL)
+  r <- if ("EXCL" %in% names(nca_res)) {
+    nca_res[!(suppressWarnings(as.numeric(nca_res$EXCL)) %in% 1), , drop = FALSE]
+  } else {
+    nca_res
+  }
+  if (nrow(r) < 3L) return(NULL)
+  pk_cols <- intersect(c("Subject", "Treatment", "Period"), names(r))
+  if (length(pk_cols) == 0L) return(NULL)
+  prof_k <- do.call(paste, c(lapply(r[pk_cols], as.character), sep = "||"))
+  subj_k <- as.character(r$Subject)
+  d_vec <- if (!is.null(names(doses)) && all(prof_k %in% names(doses))) {
+    suppressWarnings(as.numeric(doses[prof_k]))
+  } else if (!is.null(names(doses)) && all(subj_k %in% names(doses))) {
+    suppressWarnings(as.numeric(doses[subj_k]))
+  } else {
+    return(NULL)
+  }
+  ok_d <- is.finite(d_vec) & d_vec > 0
+  if (length(unique(signif(d_vec[ok_d], 8))) < 3L) return(NULL)
+  p_use <- intersect(params, names(r))
+  if (length(p_use) == 0L) return(NULL)
+  rows <- lapply(p_use, function(p) {
+    y <- suppressWarnings(as.numeric(r[[p]]))
+    ok <- ok_d & is.finite(y) & y > 0
+    if (sum(ok) < 3L || length(unique(signif(d_vec[ok], 8))) < 3L) return(NULL)
+    ld <- log(d_vec[ok]); ly <- log(y[ok])
+    fit <- tryCatch(stats::lm(ly ~ ld), error = function(e) NULL)
+    if (is.null(fit) || fit$df.residual < 1L) return(NULL)
+    sm <- summary(fit)
+    if (!"ld" %in% rownames(sm$coefficients)) return(NULL)
+    b <- unname(sm$coefficients["ld", 1]); se <- unname(sm$coefficients["ld", 2])
+    tq <- stats::qt(1 - (1 - conf_level) / 2, fit$df.residual)
+    ci_lo <- b - tq * se; ci_hi <- b + tq * se
+    ratio <- max(d_vec[ok]) / min(d_vec[ok])
+    crit_lo <- if (ratio > 1) 1 + log(0.80) / log(ratio) else NA_real_
+    crit_hi <- if (ratio > 1) 1 + log(1.25) / log(ratio) else NA_real_
+    data.frame(
+      Parameter = friendly_name(p),
+      N = sum(ok),
+      Dose_Levels = length(unique(signif(d_vec[ok], 8))),
+      Dose_Ratio = round(ratio, 2),
+      Slope_beta = round(b, 3),
+      CI_90_Lower = round(ci_lo, 3),
+      CI_90_Upper = round(ci_hi, 3),
+      R2 = round(sm$r.squared, 3),
+      Smith_Lower = round(crit_lo, 3),
+      Smith_Upper = round(crit_hi, 3),
+      Conclusion = if (is.finite(crit_lo) && ci_lo >= crit_lo && ci_hi <= crit_hi)
+        "90% CI within critical range" else "Inconclusive / outside critical range",
+      stringsAsFactors = FALSE
+    )
+  })
+  out <- do.call(rbind, Filter(Negate(is.null), rows))
+  if (is.null(out) || nrow(out) == 0L) NULL else out
 }

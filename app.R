@@ -1,7 +1,7 @@
 # ============================================================================
-# Non-Compartmental Analysis Assistant v1.9.1
+# Non-Compartmental Analysis Assistant v2.0.0
 # ============================================================================
-# Radboud Applied Pharmacometrics — Radboudumc, Nijmegen
+# Radboud Applied Pharmacometrics, Radboudumc, Nijmegen
 # Designed by Rob ter Heine
 # https://www.radboudumc.nl/en/research/research-groups/radboud-applied-pharmacometrics
 #
@@ -21,7 +21,7 @@
 #   6. Bioequivalence Testing
 # ============================================================================
 
-APP_VERSION <- "1.9.1"
+APP_VERSION <- "2.0.0"
 APP_NAME    <- "Non-Compartmental Analysis Assistant"
 
 # Mirror APP_VERSION into the global environment. When RStudio runs a single-file
@@ -155,7 +155,7 @@ ui <- page_fluid(
           icon("circle-info", class = "me-1"), "About"
         ),
         tags$a(
-          href = "NCA_Assistant_User_Manual_v1.9.pdf",
+          href = "NCA_Assistant_User_Manual_v2.0.pdf",
           target = "_blank",
           class = "btn btn-outline-light btn-sm ms-2",
           style = "font-size: 0.7rem; padding: 2px 8px;",
@@ -801,8 +801,9 @@ server <- function(input, output, session) {
               tags$th("Plan: NTID"), tags$th("Analysis"))),
             tags$tbody(lapply(seq_len(nrow(BE_DESIGNS)), function(i) {
               d <- BE_DESIGNS[i, ]
-              yn <- function(x) if (isTRUE(x)) "\u2713" else "\u2014"
-              tags$tr(tags$td(d$label), tags$td(yn(d$plan_abe)), tags$td(yn(d$plan_scaled)),
+              yn <- function(x) if (isTRUE(x)) "\u2713" else "-"
+              scaled_cell <- if (isTRUE(d$plan_rsabe)) "\u2713" else if (isTRUE(d$plan_scaled)) "ABEL only" else "-"
+              tags$tr(tags$td(d$label), tags$td(yn(d$plan_abe)), tags$td(scaled_cell),
                       tags$td(yn(d$plan_ntid)), tags$td(d$analysis_note))
             }))
           )
@@ -928,8 +929,26 @@ server <- function(input, output, session) {
           
           tags$div(
             class = "border-start border-3 border-primary ps-3 mb-3",
-            tags$h6(class = "fw-bold mb-1", "v1.9.1",
+            tags$h6(class = "fw-bold mb-1", "v2.0.0",
                     tags$span(class = "badge bg-primary ms-2", "current")),
+            tags$p(class = "text-muted mb-1", "December 2026"),
+            tags$p(class = "mb-1", tags$strong("Results can differ from v1.9.1"),
+                   " for FDA RSABE when a subject has both Reference periods but misses Test (that subject now contributes D = R1 - R2 to s_WR while leaving I, matching SAS PROC GLM in FDA Appendix G) or when a replicate sequence has zero observations (now refused as non-estimable), for the Sequence row of the fixed-effects ANOVA table on unbalanced crossovers (now Type III SS(Sequence | Period, Treatment) instead of sequential Type I), for a user-entered bioequivalence acceptance limit with more than two decimals at a boundary (limits are now rounded half-up to two decimals like the CI), for 2\u00D73\u00D73 sample-size planning under FDA RSABE (only Reference CV is used because Test is not replicated, and 2\u00D72\u00D73 is no longer offered for RSABE planning), when a sample at t = 0 is excluded in a file with a Dose column (the profile's Dose is now preserved from the unexcluded rows), for ADNCA files where actual treatment TRTA/TRTSEQA differs from planned TRTP/TRTSEQP or dosing rows have EVID != 0 (actual treatment is preferred, non-observation EVID rows are dropped, and DTYPE = 'COPY' is allowed), when Analyte type is set to Metabolite (CL and V columns are blanked as NA because the fraction metabolised is unknown), when a partial-AUC interval contains both measurable concentrations and an imputed LLOQ/2 value higher than them (interval Cmax and Tmax now prefer measurable samples), and for bundled examples example_be_parallel.csv and example_be_replicate_2x2x4.csv (tail values stored as '<0.5' rather than 0.4) and example_adnca.csv (PCLLOQ corrected to 0.1). Standard average bioequivalence and EMA ABEL runs on complete data are unchanged."),
+            tags$ul(class = "mb-0",
+              tags$li(tags$strong("New: "), "Metabolite mode in Single-Subject and Batch NCA blanks apparent clearance and volume parameters that require an unknown fraction metabolised, while reporting Cmax, Tmax, AUCs, half-life and MRT cleanly"),
+              tags$li(tags$strong("New: "), "Dose Proportionality (Smith et al., 2000 power model) in Batch NCA fits ln(PK) = alpha + beta * ln(Dose) across three or more dose levels with 90% confidence intervals and Hummel critical dose-ratio bounds"),
+              tags$li(tags$strong("New: "), "Bioequivalence Testing supports intravenous infusion studies, adds a non-parametric Tmax summary (median, range, paired Hodges-Lehmann shift and Wilcoxon signed-rank or Mann-Whitney p-value), and includes a Summary_Statistics sheet in the Excel report"),
+              tags$li(tags$strong("New: "), "Analyze One Subject at a Time adds a Reset to Automatic button for terminal-slope points, a Unit column in the parameter table and CSV export, and a step-by-step trapezoid table showing how each interval contributes to AUC"),
+              tags$li(tags$strong("New: "), "Data quality checks scan column names for direct-identifier PII under GDPR, refuse unparsed above-ULOQ text such as '>1000' or 'ALQ' per ICH M10, check sparse sampling and all-BLQ profiles per administration rather than per subject, and add Rscript install_and_run.R --check-only plus NonCompart >= 0.8.5 steady-state compatibility"),
+              tags$li(tags$strong("Security & reproducibility: "), "Figure Record scripts read figure_settings.json directly with zero string interpolation of plot labels or tick settings, reproduction scripts never install packages at runtime or alter the caller's working directory, and Analysis Records verify dose-normalised columns, metabolite mode and unsorted or BLQ-flagged single-subject entries"),
+              tags$li(tags$strong("Controlled mode: "), "every analyst write action verifies an active, unlocked analyst role on the server in real time, review signatures re-check inside the SQLite transaction that the record has not already been signed concurrently, five wrong current-password attempts lock the account and emit a security alert, audit-trail CSV exports neutralize spreadsheet formula prefixes, trail-review dialogs snapshot the head sequence number when opened, and manual-entry SHA-256 hashes match the stored record bytes"),
+              tags$li("Validation: 671 automated and 82 manual tests (was 646 and 82), with a new section of 25 tests (AUD2-01 to AUD2-25) covering every requirement of the URS by automated checks")
+            )
+          ),
+
+          tags$div(
+            class = "border-start border-3 border-secondary ps-3 mb-3",
+            tags$h6(class = "fw-bold mb-1", "v1.9.1"),
             tags$p(class = "text-muted mb-1", "November 2026"),
             tags$p(class = "mb-1", tags$strong("Results can differ from v1.9.0"),
                    " when a single-subject run uses a Dose column whose first profile is not 100 or a manual half-life fit over points that include a BLQ-imputed zero, for N_Ref and N_Test in the fixed-effects replicate table when a subject has only one observation on a treatment, for the supplementary Welch or unadjusted confidence limits when a boundary lies exactly halfway at the third decimal, and when a degenerate log-down profile has zero area (MRT is now NA instead of NaN). Standard batch and bioequivalence runs on valid data are unchanged, and the nine stored v1.8.0 runs still match."),

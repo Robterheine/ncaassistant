@@ -30,44 +30,70 @@ be_approach_choices <- function(design) {
 
 #' Per-subject contrasts for the FDA RSABE assessment
 #'
-#' Complete cases only: a subject enters when every period of the design has
-#' a value. Administrations are ordered by period. I is the test mean minus
-#' the reference mean; D is the first minus the second reference value.
-#' @return list(subjects = data.frame(subject, sequence, I, D), n_incomplete)
+#' Per FDA Progesterone guidance / Appendix G SAS PROC GLM:
+#' - ilat (I = mean(T) - mean(R)): subjects with non-missing values in all
+#'   planned periods of the design, so period weights cancel within sequence.
+#' - dlat (D = R1 - R2 in period order): all subjects with both Reference
+#'   administrations present, even if a Test period is missing.
+#' @return list(subjects = data.frame(subject, sequence, I, D),
+#'   dlat = data.frame(subject, sequence, D), n_incomplete, n_incomplete_d,
+#'   sequences_all)
 rsabe_contrasts <- function(be_data, param, design, trt_col, subj_col, per_col, seq_col) {
   n_per <- BE_DESIGNS$n_periods[BE_DESIGNS$code == design]
   y <- suppressWarnings(log(as.numeric(be_data[[param]])))
   excl <- if ("EXCLUDED" %in% names(be_data)) !is.na(be_data$EXCLUDED) & nzchar(be_data$EXCLUDED) else rep(FALSE, nrow(be_data))
   y[excl | !is.finite(y)] <- NA
-  d <- data.frame(subj = as.character(be_data[[subj_col]]), per = as.numeric(as.character(be_data[[per_col]])),
-                  trt = as.character(be_data[[trt_col]]), seq = as.character(be_data[[seq_col]]), y = y,
-                  stringsAsFactors = FALSE)
+  subj_chr <- as.character(be_data[[subj_col]])
+  per_num  <- as.numeric(as.character(be_data[[per_col]]))
+  trt_chr  <- as.character(be_data[[trt_col]])
+  seq_chr  <- as.character(be_data[[seq_col]])
+  ord <- order(subj_chr, per_num)
+  subj_chr <- subj_chr[ord]; per_num <- per_num[ord]; trt_chr <- trt_chr[ord]; seq_chr <- seq_chr[ord]; y <- y[ord]
   lv <- levels(factor(be_data[[trt_col]])); ref <- lv[1]; tst <- lv[2]
-  rows <- lapply(split(d, d$subj), function(s) {
-    s <- s[order(s$per), ]
-    if (nrow(s) != n_per || anyNA(s$y) || anyDuplicated(s$per)) return(NULL)
-    r <- s$y[s$trt == ref]; t <- s$y[s$trt == tst]
-    if (length(r) != 2 || length(t) != n_per - 2) return(NULL)
-    data.frame(subject = s$subj[1], sequence = s$seq[1], I = mean(t) - mean(r), D = r[1] - r[2],
-               stringsAsFactors = FALSE)
-  })
-  out <- do.call(rbind, rows)
-  list(subjects = out, n_incomplete = length(unique(d$subj)) - if (is.null(out)) 0L else nrow(out))
+  seqs_all <- sort(unique(seq_chr[!is.na(seq_chr) & nzchar(seq_chr)]))
+  idx_list <- split(seq_along(subj_chr), subj_chr)
+  n_tot <- length(idx_list)
+  i_subj <- character(n_tot); i_seq <- character(n_tot); i_val <- numeric(n_tot); i_d <- numeric(n_tot); ni <- 0L
+  d_subj <- character(n_tot); d_seq <- character(n_tot); d_val <- numeric(n_tot); nd <- 0L
+  for (ii in idx_list) {
+    yi <- y[ii]; pi <- per_num[ii]; ti <- trt_chr[ii]; sq <- seq_chr[ii[1L]]; sb <- subj_chr[ii[1L]]
+    if (is.na(sq) || !nzchar(sq)) next
+    is_r <- ti == ref & !is.na(yi)
+    if (sum(is_r) == 2L && !anyDuplicated(pi[is_r])) {
+      yr <- yi[is_r]
+      nd <- nd + 1L
+      d_subj[nd] <- sb; d_seq[nd] <- sq; d_val[nd] <- yr[1L] - yr[2L]
+    }
+    if (length(ii) == n_per && !anyNA(yi) && !anyDuplicated(pi)) {
+      r <- yi[ti == ref]; t <- yi[ti == tst]
+      if (length(r) == 2L && length(t) == n_per - 2L) {
+        ni <- ni + 1L
+        i_subj[ni] <- sb; i_seq[ni] <- sq; i_val[ni] <- mean(t) - mean(r); i_d[ni] <- r[1L] - r[2L]
+      }
+    }
+  }
+  out_i <- if (ni > 0L) data.frame(subject = i_subj[seq_len(ni)], sequence = i_seq[seq_len(ni)],
+                                   I = i_val[seq_len(ni)], D = i_d[seq_len(ni)], stringsAsFactors = FALSE) else NULL
+  out_d <- if (nd > 0L) data.frame(subject = d_subj[seq_len(nd)], sequence = d_seq[seq_len(nd)],
+                                   D = d_val[seq_len(nd)], stringsAsFactors = FALSE) else NULL
+  list(subjects = out_i, dlat = out_d, n_incomplete = n_tot - ni, n_incomplete_d = n_tot - nd,
+       sequences_all = seqs_all)
 }
 
 #' FDA reference-scaled average bioequivalence (RSABE), Appendix G
 #'
 #' Steps: I ~ Sequence gives the equally weighted sequence-mean estimate, its
-#' standard error and 90% limits (t, n - m df); x = estimate^2 - se^2; boundx
-#' is the larger squared 90% limit; D ~ Sequence gives s2wr = MSE/2 and the
-#' 95% upper bound boundy of -theta * s2wr (chi-square); the criterion bound
-#' is (x + y) + sqrt((boundx - x)^2 + (boundy - y)^2). RSABE is met when it is
+#' standard error and 90% limits (t, ni - m df); x = estimate^2 - se^2; boundx
+#' is the larger squared 90% limit; D ~ Sequence on all subjects with both
+#' Reference periods gives s2wr = MSE/2 and the 95% upper bound boundy of
+#' -theta * s2wr (chi-square, dfd = nd - m df); the criterion bound is
+#' (x + y) + sqrt((boundx - x)^2 + (boundy - y)^2). RSABE is met when it is
 #' at or below 0 and the point estimate lies within 80.00-125.00%. Below the
 #' switch (s_WR < 0.294) no scaling applies: the caller uses the standard
 #' route (here only flagged).
-#' @return list(ok, reason, n, n_incomplete, seqs, pe, ci_lo, ci_hi (percent), est, se, dfi,
-#'   sWR, dfd, x, boundx, y, boundy, critbound, scaled (sWR >= switch), pe_ok, pass,
-#'   limit_lo, limit_hi (implied scaled limits, percent))
+#' @return list(ok, reason, n, nd, n_incomplete, n_incomplete_d, seqs, pe, ci_lo,
+#'   ci_hi (percent), est, se, dfi, mse_i, sWR, dfd, x, boundx, y, boundy,
+#'   critbound, scaled (sWR >= switch), pe_ok, pass, limit_lo, limit_hi)
 rsabe_assess <- function(be_data, param, design, trt_col, subj_col, per_col, seq_col) {
   if (!design %in% BE_SCALED_DESIGNS$rsabe)
     return(list(ok = FALSE, reason = paste0("FDA RSABE is defined for the 2x3x3 partial replicate and the ",
@@ -78,30 +104,49 @@ rsabe_assess <- function(be_data, param, design, trt_col, subj_col, per_col, seq
   if (anyNA(suppressWarnings(as.numeric(as.character(be_data[[per_col]])))))
     return(list(ok = FALSE, reason = "RSABE needs the Period values to be numbers (1, 2, 3, ...), so that the administrations can be put in order."))
   cc <- rsabe_contrasts(be_data, param, design, trt_col, subj_col, per_col, seq_col)
-  s <- cc$subjects; n <- if (is.null(s)) 0L else nrow(s)
-  seqs <- if (n > 0) length(unique(s$sequence)) else 0L
-  if (n < 3 || seqs < 1 || n - seqs < 2)
-    return(list(ok = FALSE, n = n, n_incomplete = cc$n_incomplete,
+  s <- cc$subjects; d <- cc$dlat
+  n <- if (is.null(s)) 0L else nrow(s)
+  nd <- if (is.null(d)) 0L else nrow(d)
+  seqs_i <- if (n > 0L) length(unique(s$sequence)) else 0L
+  seqs_d <- if (nd > 0L) length(unique(d$sequence)) else 0L
+  if (length(cc$sequences_all) < 2L && seqs_i < 2L) {
+    if (n < 3L && length(cc$sequences_all) >= 2L)
+      return(list(ok = FALSE, n = n, nd = nd, n_incomplete = cc$n_incomplete, n_incomplete_d = cc$n_incomplete_d,
+                  reason = "Too few subjects with data in every period for the RSABE assessment."))
+    if (length(cc$sequences_all) == 1L && (n + cc$n_incomplete) >= 3L)
+      return(list(ok = FALSE, n = n, nd = nd, n_incomplete = cc$n_incomplete, n_incomplete_d = cc$n_incomplete_d,
+                  reason = "RSABE needs at least two sequences; all subjects are in one."))
+  }
+  if (n < 3L || seqs_i < 1L || n - seqs_i < 2L || nd < 3L || seqs_d < 1L || nd - seqs_d < 2L)
+    return(list(ok = FALSE, n = n, nd = nd, n_incomplete = cc$n_incomplete, n_incomplete_d = cc$n_incomplete_d,
                 reason = "Too few subjects with data in every period for the RSABE assessment."))
-  if (seqs < 2)
-    return(list(ok = FALSE, n = n, n_incomplete = cc$n_incomplete,
+  if (seqs_i < 2L)
+    return(list(ok = FALSE, n = n, nd = nd, n_incomplete = cc$n_incomplete, n_incomplete_d = cc$n_incomplete_d,
                 reason = "RSABE needs at least two sequences; all subjects are in one."))
-  s$sequence <- factor(s$sequence)
-  fi <- lm(I ~ sequence, data = s); fd <- lm(D ~ sequence, data = s)
-  m <- nlevels(s$sequence); dfi <- n - m
-  mse_i <- sum(residuals(fi)^2) / dfi
-  nk <- as.numeric(table(s$sequence))
-  est <- mean(tapply(s$I, s$sequence, mean))
+  expected_seqs <- max(BE_DESIGNS$n_sequences[BE_DESIGNS$code == design], length(cc$sequences_all))
+  if (seqs_i < expected_seqs || seqs_d < expected_seqs)
+    return(list(ok = FALSE, n = n, nd = nd, n_incomplete = cc$n_incomplete, n_incomplete_d = cc$n_incomplete_d,
+                reason = sprintf(paste0("RSABE needs contrast observations in every planned sequence of the %s design ",
+                                        "(found %d of %d sequences for T-R and %d of %d for R1-R2); ",
+                                        "without every sequence, period effects do not cancel."),
+                                 design, seqs_i, expected_seqs, seqs_d, expected_seqs)))
+  f_i <- factor(s$sequence); m <- nlevels(f_i); dfi <- n - m
+  nk <- as.numeric(tabulate(f_i, nbins = m))
+  means_i <- vapply(split(s$I, f_i), mean, numeric(1))
+  mse_i <- sum((s$I - means_i[as.integer(f_i)])^2) / dfi
+  est <- mean(means_i)
   se <- sqrt(mse_i * sum((1 / m)^2 / nk))
   tq <- qt(0.95, dfi); lcl <- est - tq * se; ucl <- est + tq * se
   x <- est^2 - se^2; boundx <- max(abs(lcl), abs(ucl))^2
-  dfd <- n - m; s2wr <- sum(residuals(fd)^2) / dfd / 2; swr <- sqrt(s2wr)
+  f_d <- factor(d$sequence); md <- nlevels(f_d); dfd <- nd - md
+  means_d <- vapply(split(d$D, f_d), mean, numeric(1))
+  s2wr <- sum((d$D - means_d[as.integer(f_d)])^2) / dfd / 2; swr <- sqrt(s2wr)
   y <- -RSABE_THETA * s2wr; boundy <- y * dfd / qchisq(0.95, dfd)
   crit <- (x + y) + sqrt((boundx - x)^2 + (boundy - y)^2)
   pe <- 100 * exp(est)
   pe_ok <- pe_within_limits(pe)
   scaled <- swr >= RSABE_SWITCH
-  list(ok = TRUE, n = n, n_incomplete = cc$n_incomplete, seqs = m,
+  list(ok = TRUE, n = n, nd = nd, n_incomplete = cc$n_incomplete, n_incomplete_d = cc$n_incomplete_d, seqs = m,
        pe = pe, ci_lo = 100 * exp(lcl), ci_hi = 100 * exp(ucl), est = est, se = se, dfi = dfi, mse_i = mse_i,
        sWR = swr, dfd = dfd, x = x, boundx = boundx, y = y, boundy = boundy, critbound = crit,
        scaled = scaled, pe_ok = pe_ok, pass = scaled && crit <= 0 && pe_ok,
@@ -158,7 +203,8 @@ be_assess_parameter <- function(approach = "standard", be_data, param, design, .
     # The EMA point-estimate condition is part of the method; the checkbox of the fixed-limits mode does not apply
     a <- args; a$be_lower <- lim[1]; a$be_upper <- lim[2]; a$widened_scope <- "cmax"; a$pe_constraint <- TRUE
     out <- fit(a)
-    out$scaled <- list(approach = "abel", CVwR = v$cv, sWR = v$sw, df = v$df, lower = lim[1], upper = lim[2])
+    out$scaled <- list(approach = "abel", CVwR = v$cv, sWR = v$sw, df = v$df, n_subjects = v$n_subjects,
+                       lower = lim[1], upper = lim[2])
     return(add_cols(out, if (v$cv > 30 && is.null(out$reason)) "Scaled" else "Standard", v$sw, lim[1], lim[2], NA_real_))
   }
   # RSABE
@@ -197,6 +243,7 @@ be_assess_parameter <- function(approach = "standard", be_data, param, design, .
   out$row$N_Test <- r$n; out$row$N_Ref <- r$n; out$row$DF <- r$dfi; out$row$MSE <- round(r$mse_i, 6)
   out$row$Model <- "RSABE (intra-subject contrasts, FDA Appendix G)"
   out$estimate$pe <- r$pe; out$estimate$ci_lo <- r$ci_lo; out$estimate$ci_hi <- r$ci_hi
+  out$estimate$dfe <- r$dfi; out$estimate$mse <- r$mse_i
   out$scaled <- r
   add_cols(out, "Scaled", r$sWR, r$limit_lo, r$limit_hi, r$critbound)
 }
@@ -219,40 +266,54 @@ be_scaled_explain <- function(row, name, ci_level = 90) {
   tail <- if (near) " s_WR is close to the switch, so a small change in the data can change the route." else ""
   met <- if (row$Bioequivalent == "YES") "Bioequivalence concluded." else "Bioequivalence not concluded."
   if (row$Approach == "FDA RSABE") {
+    swr_str <- if (is.finite(row$s_WR) && abs(row$s_WR - RSABE_SWITCH) < 0.0005 && row$s_WR != RSABE_SWITCH)
+      sprintf("%.4f", row$s_WR) else sprintf("%.3f", row$s_WR)
     if (row$Route == "Scaled")
-      return(sprintf("%s: s_WR %.3f at or above %.3f, scaled route; criterion bound %.4f %s 0; point estimate %s%% %s 80 to 125%%. %s%s",
-                     name, row$s_WR, RSABE_SWITCH, row$Crit_Bound, if (row$Crit_Bound <= 0) "at or below" else "above",
+      return(sprintf("%s: s_WR %s at or above %.3f, scaled route; criterion bound %.4f %s 0; point estimate %s%% %s 80 to 125%%. %s%s",
+                     name, swr_str, RSABE_SWITCH, row$Crit_Bound, if (row$Crit_Bound <= 0) "at or below" else "above",
                      pe_str, inside(pe_ok), met, tail))
-    return(sprintf("%s: s_WR %.3f below %.3f, so no scaling: the standard test against 80 to 125%% with the model chosen under Statistical model, not the FDA replicate model (%s%% CI %.2f to %.2f%%). %s%s",
-                   name, row$s_WR, RSABE_SWITCH, ci_level, row$CI_Lower, row$CI_Upper, met, tail))
+    return(sprintf("%s: s_WR %s below %.3f, so no scaling: the standard test against 80 to 125%% with the model chosen under Statistical model, not the FDA replicate model (%s%% CI %.2f to %.2f%%). %s%s",
+                   name, swr_str, RSABE_SWITCH, ci_level, row$CI_Lower, row$CI_Upper, met, tail))
   }
   if (!is.finite(row$s_WR))
     return(sprintf("%s: standard limits, 80 to 125%% (the EMA widens Cmax only). %s", name, met))
   cv <- 100 * sqrt(exp(row$s_WR^2) - 1)
+  cv_str <- if (abs(cv - 30) < 0.05 && cv != 30) sprintf("%.2f", cv) else sprintf("%.1f", cv)
   if (row$Route == "Scaled")
-    return(sprintf("%s: CVwR %.1f%%, above 30%%; limits %.2f to %.2f%%; %s%% CI %.2f to %.2f%% %s the limits; point estimate %s%% %s 80 to 125%%. %s%s",
-                   name, cv, row$Scaled_Lower, row$Scaled_Upper, ci_level, row$CI_Lower, row$CI_Upper,
-                   inside(row$CI_Lower >= row$Scaled_Lower && row$CI_Upper <= row$Scaled_Upper), pe_str, inside(pe_ok), met, tail))
-  sprintf("%s: CVwR %.1f%%, at or below 30%%, so the standard limits of 80 to 125%% apply. %s%s", name, cv, met, tail)
+    return(sprintf("%s: CVwR %s%%, above 30%%; limits %.2f to %.2f%%; %s%% CI %.2f to %.2f%% %s the limits; point estimate %s%% %s 80 to 125%%. %s%s",
+                   name, cv_str, row$Scaled_Lower, row$Scaled_Upper, ci_level, row$CI_Lower, row$CI_Upper,
+                   inside(round_half_up(row$CI_Lower, 2) >= round_half_up(row$Scaled_Lower, 2) &&
+                            round_half_up(row$CI_Upper, 2) <= round_half_up(row$Scaled_Upper, 2)),
+                   pe_str, inside(pe_ok), met, tail))
+  sprintf("%s: CVwR %s%%, at or below 30%%, so the standard limits of 80 to 125%% apply. %s%s", name, cv_str, met, tail)
 }
 
 #' Notes on a scaled run: subject numbers and the switch
 #'
 #' The FDA recommends at least 24 evaluable subjects for RSABE; the assessment
 #' is still computed. Subjects who lack a period are left out of the
-#' contrasts, and their number is reported.
+#' contrasts, and their number is reported. For EMA ABEL, Q&A guidance
+#' recommends at least 12 subjects with repeated Reference data.
 #' @param ci_df CI table of the run
 #' @param details named list of the `scaled` elements of be_assess_parameter()
 #' @return character vector
 be_scaled_notes <- function(ci_df, details) {
   out <- character(0)
   if (is.null(ci_df) || !"Approach" %in% names(ci_df)) return(out)
+  if (any(ci_df$Approach == "EMA ABEL", na.rm = TRUE)) {
+    n_ref <- suppressWarnings(min(unlist(lapply(details, function(d)
+      if (identical(d$approach, "abel") && !is.null(d$n_subjects)) d$n_subjects else NA)), na.rm = TRUE))
+    if (is.finite(n_ref) && n_ref < 12L)
+      out <- c(out, sprintf(paste0("EMA Q&A on bioequivalence recommends at least 12 subjects with two or more ",
+                                   "Reference administrations to widen the Cmax limits (found %d). ",
+                                   "Discuss the reliability of the CVwR estimate."), as.integer(n_ref)))
+  }
   if (any(ci_df$Approach == "FDA RSABE", na.rm = TRUE)) {
     n <- suppressWarnings(min(unlist(lapply(details, function(d) if (isTRUE(d$ok)) d$n else NA)), na.rm = TRUE))
     if (is.finite(n) && n < RSABE_MIN_SUBJECTS)
       out <- c(out, sprintf(paste0("The FDA recommends at least %d evaluable subjects for RSABE (found %d in the contrast). ",
                                    "The assessment is computed anyway; discuss the sample size."), RSABE_MIN_SUBJECTS, n))
-    lost <- unique(unlist(lapply(details, function(d) if (isTRUE(d$ok)) d$n_incomplete else NULL)))
+    lost <- unique(unlist(lapply(details, function(d) if (isTRUE(d$ok)) c(d$n_incomplete, d$n_incomplete_d) else NULL)))
     if (any(lost > 0))
       out <- c(out, sprintf(paste0("Subjects who lack a value in one or more periods are left out of the RSABE contrasts ",
                                    "(up to %d subject(s)); the numbers of subjects used are in the downloads."), max(lost)))
@@ -300,7 +361,7 @@ be_scaled_sheet <- function(be_results) {
                Crit_Bound = ci$Crit_Bound[i], Point_Est = ci$Point_Est[i],
                Limit_Lower = if (ci$Route[i] == "Scaled") ci$Scaled_Lower[i] else NA_real_,
                Limit_Upper = if (ci$Route[i] == "Scaled") ci$Scaled_Upper[i] else NA_real_,
-               Subjects_used = g(d, "n"), Subjects_left_out = g(d, "n_incomplete"),
+               Subjects_used = g(d, "n"), Subjects_reference = g(d, "nd"), Subjects_left_out = g(d, "n_incomplete"),
                Verdict = ci$Bioequivalent[i], stringsAsFactors = FALSE)
   }))
 }
