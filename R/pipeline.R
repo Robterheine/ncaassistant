@@ -220,7 +220,7 @@ resolve_exclusions <- function(data, col_map, excl) {
 
 #' The file columns mapped to a role, named by role
 mapped_roles <- function(col_map) {
-  roles <- unlist(col_map[intersect(c("subject", "time", "conc", "dose", "treatment", "period", "sequence"), names(col_map))])
+  roles <- unlist(col_map[intersect(c("subject", "time", "conc", "dose", "dose_weight", "treatment", "period", "sequence"), names(col_map))])
   roles[!is.na(roles) & nzchar(roles)]
 }
 
@@ -305,6 +305,16 @@ prepare_pk_dataset <- function(raw, col_map, opts = list()) {
   data <- data[!is.na(data[[col_map$time]]), ]
   data <- data[order(data[[col_map$subject]], data[[col_map$time]]), ]
   n_dropped <- n_before - nrow(data)
+
+  # Preserve each profile's dose before sample exclusions remove rows (for
+  # example when Dose was recorded only on the t = 0 row and t = 0 is excluded)
+  if (!is.null(col_map$dose) && col_map$dose %in% names(data) && nrow(data) > 0L) {
+    d_prof <- dose_by_profile(data, col_map)
+    pk_pre <- profile_key(data, col_map)$key
+    d_cur  <- suppressWarnings(as.numeric(data[[col_map$dose]]))
+    na_d   <- is.na(d_cur) & !is.na(d_prof[pk_pre])
+    if (any(na_d)) data[[col_map$dose]][na_d] <- d_prof[pk_pre[na_d]]
+  }
 
   # Samples the analyst excluded are removed before the BLQ rule, as if they
   # had never been collected
@@ -976,6 +986,39 @@ fix_tlag <- function(r, time, conc, adm, is_blq = NULL) {
   r
 }
 
+# NonCompart >= 0.8.5 added a mandatory `tau` argument when SS = TRUE and
+# forbade "AUCTAU" in iAUC$Name. Calling with SS = FALSE and a private iAUC
+# name, then restoring SS-style CL/Vz before steady_state_parameters() rescales
+# AUClast -> AUCtau, gives identical results on 0.8.0 and >= 0.8.5.
+.nc_has_tau <- function() "tau" %in% names(formals(NonCompart::sNCA))
+
+.nc_ss_shim <- function(r, dose, adm, settings, mw_val, keys = NULL) {
+  u_tab <- NonCompart::Unit(doseUnit = settings$dose_unit, timeUnit = settings$time_unit,
+                            concUnit = settings$conc_unit, MW = mw_val)
+  cl_col <- if (toupper(adm) == "EXTRAVASCULAR") "CLFO" else "CLO"
+  vz_col <- if (toupper(adm) == "EXTRAVASCULAR") "VZFO" else "VZO"
+  cl_fac <- as.numeric(u_tab[cl_col, "Factor"])
+  vz_fac <- as.numeric(u_tab[vz_col, "Factor"])
+  names(r)[names(r) == ".AUCTAU_SS"] <- "AUCTAU"
+  if (is.data.frame(r)) {
+    d_row <- if (length(dose) > 1 && !is.null(keys)) dose[match(as.character(r[[1]]), as.character(keys))] else dose
+    auclst <- suppressWarnings(as.numeric(r$AUCLST))
+    lamz   <- suppressWarnings(as.numeric(r$LAMZ))
+    ok_a   <- !is.na(auclst) & auclst > 0
+    ok_v   <- ok_a & !is.na(lamz) & lamz > 0
+    if (cl_col %in% names(r)) r[[cl_col]] <- ifelse(ok_a, (d_row / auclst) * cl_fac, NA_real_)
+    if (vz_col %in% names(r)) r[[vz_col]] <- ifelse(ok_v, (d_row / auclst / lamz) * vz_fac, NA_real_)
+  } else {
+    auclst <- suppressWarnings(as.numeric(r[["AUCLST"]]))
+    lamz   <- suppressWarnings(as.numeric(r[["LAMZ"]]))
+    if (cl_col %in% names(r))
+      r[[cl_col]] <- if (!is.na(auclst) && auclst > 0) (dose / auclst) * cl_fac else NA_real_
+    if (vz_col %in% names(r))
+      r[[vz_col]] <- if (!is.na(auclst) && auclst > 0 && !is.na(lamz) && lamz > 0) (dose / auclst / lamz) * vz_fac else NA_real_
+  }
+  r
+}
+
 #' NCA for one profile given as vectors (single-subject analysis)
 #'
 #' Same NonCompart call and options as run_nca(), so a profile analysed on
@@ -1011,6 +1054,11 @@ run_single_nca <- function(time, conc, settings, time_used = NULL, is_blq = NULL
   no_fit <- !is.null(blq_fit) && length(blq_fit$points) == 0
   nc_points <- if (!is.null(use)) use else if (!is.null(blq_fit) && !no_fit) blq_fit$points
   num0 <- function(v) { v <- suppressWarnings(as.numeric(v)); if (length(v) == 0 || is.na(v)) 0 else v }
+  d_val <- num0(settings$dose)
+  if (!is.finite(d_val) || d_val <= 0) {
+    warning("Dose must be a positive number.")
+    return(NULL)
+  }
   ss <- isTRUE(settings$is_steady_state)
   tau <- steady_state_tau(settings)
   if (ss && is.na(tau)) {
@@ -1023,24 +1071,29 @@ run_single_nca <- function(time, conc, settings, time_used = NULL, is_blq = NULL
     warning(pauc_err)
     return(NULL)
   }
+  has_tau <- .nc_has_tau()
+  ss_name <- if (ss && has_tau) ".AUCTAU_SS" else "AUCTAU"
   iauc <- rbind(partial_auc_iauc(pauc),
-                if (ss) data.frame(Name = "AUCTAU", Start = 0, End = tau, stringsAsFactors = FALSE))
-  r <- NonCompart::sNCA(t_num, c_num, dose = num0(settings$dose), adm = adm, down = down,
+                if (ss) data.frame(Name = ss_name, Start = 0, End = tau, stringsAsFactors = FALSE))
+  r <- NonCompart::sNCA(t_num, c_num, dose = d_val, adm = adm, down = down,
                    dur = if (adm == "Infusion") num0(settings$infusion_duration) else 0,
                    doseUnit = settings$dose_unit, timeUnit = settings$time_unit,
-                   concUnit = settings$conc_unit, SS = isTRUE(settings$is_steady_state),
+                   concUnit = settings$conc_unit, SS = if (has_tau) FALSE else ss,
                    # R2ADJ = 0 avoids NonCompart's interactive slope picker (see run_nca)
                    R2ADJ = 0, MW = num0(settings$mw), UsePoints = nc_points,
                    iAUC = if (is.null(iauc)) "" else iauc)
+  if (ss && has_tau) r <- .nc_ss_shim(r, d_val, adm, settings, num0(settings$mw))
   r <- fix_log_down_zeros(r, t_num, c_num, adm, down,
                           dur = if (adm == "Infusion") num0(settings$infusion_duration) else 0, ss = ss)
   if (!is.null(nc_points))
     r <- fix_predicted_clast(r, adm, dur = if (adm == "Infusion") num0(settings$infusion_duration) else 0)
   r <- fix_tlag(r, t_num, c_num, adm, is_blq)
+  bad_diag <- is.null(use) && (no_fit || is.na(r["LAMZ"]))
   # The analyst's R2 threshold applies to the automatic fit, not to points
   # chosen by hand
   low <- is.null(use) && (no_fit || below_r2_threshold(r["R2ADJ"], settings$r2adj_threshold))
   if (low) r[lamz_dependent_cols(names(r), settings$is_steady_state)] <- NA
+  if (bad_diag) r[intersect(c("R2", "R2ADJ", "CORRXY", "LAMZNPT", "LAMZLL", "LAMZUL"), names(r))] <- NA
   if (ss) {
     r <- steady_state_parameters(r, t_all, c_all, tau, lamz_rejected = low, window = ctau_window(settings, tau))
     for (msg in steady_state_tau_notes(r[["CTAU_SS"]], r[["CTAU_TIME"]], r[["AUCTAU_PCTEXT"]], "this profile",
@@ -1344,8 +1397,12 @@ partial_auc_profile <- function(r, spec, time, conc, is_blq = NULL,
     }
     values[nm$auc[i]] <- auc
     in_win <- covered & x >= s - tol(s) & x <= e + tol(e)
+    measurable <- in_win & y > 0 & (if (is.null(blq)) TRUE else !blq)
     if (isTRUE(spec$cmax[i])) {
-      if (any(in_win)) {
+      if (any(measurable)) {
+        j <- which(measurable)[which.max(y[measurable])]
+        values[nm$cmax[i]] <- y[j]; values[nm$tmax[i]] <- x[j]
+      } else if (any(in_win)) {
         j <- which(in_win)[which.max(y[in_win])]
         values[nm$cmax[i]] <- y[j]; values[nm$tmax[i]] <- x[j]
       } else {
@@ -1357,7 +1414,6 @@ partial_auc_profile <- function(r, spec, time, conc, is_blq = NULL,
     on_grid <- function(v) any(abs(x - v) <= tol(v))
     flags$offgrid[i] <- covered && ((s > 0 && !on_grid(s)) || (spec$end[i] != "t" && !on_grid(e)))
     flags$blq[i] <- covered && !is.null(blq) && any(in_win) && sum(blq[in_win]) > sum(in_win) * blq_fraction
-    measurable <- in_win & y > 0 & (if (is.null(blq)) TRUE else !blq)
     flags$sparse[i] <- covered && sum(measurable) < 3
   }
   c(list(values = values, tlast = tl), flags)
@@ -1452,8 +1508,10 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
     warning(pauc_err)
     return(NULL)
   }
+  has_tau <- .nc_has_tau()
+  ss_name <- if (ss && has_tau) ".AUCTAU_SS" else "AUCTAU"
   iAUC_df <- rbind(partial_auc_iauc(pauc),
-                   if (ss) data.frame(Name = "AUCTAU", Start = 0, End = tau, stringsAsFactors = FALSE))
+                   if (ss) data.frame(Name = ss_name, Start = 0, End = tau, stringsAsFactors = FALSE))
   if (is.null(iAUC_df)) iAUC_df <- ""
   
   # Determine administration mode
@@ -1544,21 +1602,40 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
   final_keys  <- unique(data[[nca_key]])
   subj_by_key <- as.character(data[[col_map$subject]][match(final_keys, data[[nca_key]])])
   dose_in <- settings$dose
+  is_metab <- identical(settings$analyte_role, "metabolite")
 
   if (length(dose_in) <= 1) {
     dose_num <- suppressWarnings(as.numeric(dose_in))
+    if (length(dose_num) == 0 || !is.finite(dose_num) || dose_num <= 0) {
+      if (is_metab) {
+        dose_num <- 1
+      } else {
+        warning("Dose must be a positive number.")
+        return(NULL)
+      }
+    }
   } else if (!is.null(names(dose_in))) {
     # Named by profile key (dose_by_profile) or by subject (dose_by_subject)
     by_profile <- all(as.character(final_keys) %in% names(dose_in))
     dose_num <- suppressWarnings(as.numeric(
       if (by_profile) dose_in[as.character(final_keys)] else dose_in[subj_by_key]))
-    # A missing or infinite dose would give plausible Cmax and AUC next to
-    # meaningless CL/F and Vz/F, so the analysis stops
-    if (any(!is.finite(dose_num))) {
-      warning("No dose value for subject(s): ",
-              paste(unique(subj_by_key[!is.finite(dose_num)]), collapse = ", "),
-              ". Check the Dose column.")
-      return(NULL)
+    if (is_metab) {
+      dose_num[!is.finite(dose_num) | dose_num <= 0] <- 1
+    } else {
+      # A missing or infinite dose would give plausible Cmax and AUC next to
+      # meaningless CL/F and Vz/F, so the analysis stops
+      if (any(!is.finite(dose_num))) {
+        warning("No dose value for subject(s): ",
+                paste(unique(subj_by_key[!is.finite(dose_num)]), collapse = ", "),
+                ". Check the Dose column.")
+        return(NULL)
+      }
+      if (any(dose_num <= 0)) {
+        warning("Zero or negative dose value for subject(s): ",
+                paste(unique(subj_by_key[dose_num <= 0]), collapse = ", "),
+                ". Check the Dose column.")
+        return(NULL)
+      }
     }
   } else {
     warning("Per-subject doses must be supplied as a vector named by subject ID. ",
@@ -1618,7 +1695,7 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
       # profiles (DetSlope only ever fires below threshold).
       R2ADJ     = 0,
       MW        = mw_num,
-      SS        = settings$is_steady_state,
+      SS        = if (has_tau) FALSE else settings$is_steady_state,
       iAUC      = iAUC_df,
       UsePoints = use_points
     )
@@ -1637,6 +1714,9 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
     }
     NULL
   })
+
+  if (!is.null(result) && ss && has_tau)
+    result <- .nc_ss_shim(result, dose_num, adm, settings, mw_num, keys = final_keys)
   
   if (!is.null(result)) {
     for (i in seq_len(nrow(result))) {
@@ -1659,6 +1739,7 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
   # derived from it. Profiles with a manual selection are exempt.
   if (!is.null(result) && "R2ADJ" %in% names(result)) {
     k <- match(as.character(result[[1]]), as.character(final_keys))
+    bad_diag <- (!manual[k]) & (no_fit[k] | is.na(result$LAMZ))
     low <- (below_r2_threshold(result$R2ADJ, settings$r2adj_threshold) | no_fit[k]) & !manual[k]
     if (ss) {
       keys_ss <- as.character(result[[1]])
@@ -1693,6 +1774,10 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
               if (sum(low) > 5) " ..." else "",
               ". Half-life, AUC to infinity, CL/F, Vz/F and MRT are missing for these profiles; ",
               "review them in Half-Life Review.")
+    }
+    if (any(bad_diag)) {
+      for (cc in intersect(c("R2", "R2ADJ", "CORRXY", "LAMZNPT", "LAMZLL", "LAMZUL"), names(result)))
+        result[[cc]][bad_diag] <- NA_real_
     }
   }
 
@@ -1733,6 +1818,14 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
   }
 
   if (!is.null(result)) result <- lambda_z_flags(result, lz_rules(settings), ss = ss, adm = adm)
+  if (!is.null(result) && is_metab) {
+    metab_na <- intersect(c("CLFO", "VZFO", "CLO", "VZO", "VSSO",
+                            "CLFP", "VZFP", "CLP", "VZP", "VSSP",
+                            "CMAXD", "AUCIFOD", "AUCIFPD"), names(result))
+    for (cc in metab_na) result[[cc]] <- NA_real_
+    warning("Metabolite mode: apparent clearance and volume (CL/F, Vz/F, CL, Vz, Vss) ",
+            "require the fraction metabolised (fm) and are set to NA.")
+  }
   # Profiles the analyst excluded keep their NCA, marked EXCL = 1: they are
   # left out of summaries, mean curves and bioequivalence
   if (!is.null(result)) {
@@ -1892,9 +1985,14 @@ read_record_input <- function(rec) {
 #' Per-subject doses are recomputed from the Dose column with
 #' dose_by_subject(), exactly as the app computed them.
 record_nca_settings <- function(rec, data, col_map) {
+  role <- if (is.null(rec$analyte_role)) "parent" else rec$analyte_role
   dose <- if (identical(rec$dose_source, "per_profile")) dose_by_profile(data, col_map) else
           if (identical(rec$dose_source, "per_subject")) dose_by_subject(data, col_map) else rec$dose
-  list(admin_route = rec$admin_route, dose = dose,
+  if (identical(role, "metabolite") && !isTRUE(rec$dose_normalised) && length(dose) <= 1) {
+    d0 <- suppressWarnings(as.numeric(dose))
+    if (length(d0) == 0 || !is.finite(d0) || d0 <= 0) dose <- 1
+  }
+  list(admin_route = rec$admin_route, dose = dose, analyte_role = role,
        infusion_duration = if (is.null(rec$infusion_dur)) 0 else rec$infusion_dur,
        is_steady_state = isTRUE(rec$steady_state), tau = rec$tau, ctau_window = rec$ctau_window,
        dose_unit = rec$dose_unit, time_unit = rec$time_unit, conc_unit = rec$conc_unit,
@@ -1902,6 +2000,39 @@ record_nca_settings <- function(rec, data, col_map) {
        mw = if (is.null(rec$mw)) 0 else rec$mw, partial_aucs = partial_auc_spec(rec$partial_aucs),
        lz_rules = rec$lz_rules, exclusions = rec$exclusions,
        partial_auc_blq_fraction = rec$partial_auc_blq_fraction)
+}
+
+#' Add dose-normalized parameters to NCA results
+#'
+#' Lives in pipeline.R (shipped in every Analysis Record as nca_pipeline.R) so
+#' standalone reproduction scripts can replay dose_normalised = TRUE.
+#' @param nca_result Data frame of NCA results (from tblNCA)
+#' @param dose Numeric dose value (or vector per subject / profile)
+#' @return Data frame with additional _DN columns
+add_dose_normalized <- function(nca_result, dose) {
+  # A per-subject dose vector is matched to each profile by subject ID. A
+  # crossover has several profiles per subject, and the result is sorted by
+  # profile key, so dividing by position would use other subjects' doses.
+  if (length(dose) > 1 && !is.null(names(dose))) {
+    subj <- if ("Subject" %in% names(nca_result)) nca_result$Subject else nca_result[[1]]
+    cols <- intersect(c("Subject", "Treatment", "Period"), names(nca_result))
+    key <- if (length(cols) > 1) do.call(paste, c(lapply(nca_result[cols], as.character), sep = "||")) else as.character(subj)
+    dose <- as.numeric(if (all(key %in% names(dose))) dose[key] else dose[as.character(subj)])
+  }
+  # Parameters that should be dose-normalized. Partial AUCs and the maximum
+  # concentration within an interval are exposure metrics like the others, so
+  # they are normalised as well; Tmax within an interval is a time.
+  # At steady state the exposure metrics are AUCtau, Cavg, Cmin and Ctau.
+  dn_params <- c("CMAX", "AUCLST", "AUCIFO", "AUCIFP",
+                 "AUMCLST", "AUMCIFO", "AUMCIFP", "AUCTAU", "CAVG", "CMIN_SS", "CTAU_SS",
+                 grep("^(AUC|CMAX)_", partial_auc_cols(names(nca_result)), value = TRUE))
+  for (p in dn_params) {
+    if (p %in% names(nca_result)) {
+      new_name <- paste0(p, "_DN")
+      nca_result[[new_name]] <- as.numeric(nca_result[[p]]) / dose
+    }
+  }
+  nca_result
 }
 
 #' Compare a reproduced bioequivalence table with the app's
@@ -1995,12 +2126,14 @@ compare_with_reference <- function(result, ref_file = "app_results_reference.csv
     return(invisible("DIFFERENT"))
   }
   # Every parameter must be on both sides: a column deleted from the
-  # reference would otherwise simply not be compared. Dose-normalised values
-  # are added by the app after the NCA and are not reproduced.
+  # reference would otherwise simply not be compared. Legacy records that did
+  # not replay add_dose_normalized() still skip _DN columns; v2.0+ records
+  # reproduce and compare them.
   ref_names <- if (is.data.frame(result)) names(ref) else ref$Parameter
   res_names <- names(result)[vapply(names(result), function(n) is.numeric(result[[n]]), logical(1))]
   keys <- c("Subject", "Treatment", "Period")
-  one_side <- union(setdiff(setdiff(ref_names, keys), c(names(result), grep("_DN$", ref_names, value = TRUE))),
+  dn_skip <- if (any(grepl("_DN$", names(result)))) character(0) else grep("_DN$", ref_names, value = TRUE)
+  one_side <- union(setdiff(setdiff(ref_names, keys), c(names(result), dn_skip)),
                     setdiff(setdiff(res_names, keys), ref_names))
   if (length(one_side) > 0) {
     cat("Result: DIFFERENT (parameters present on one side only: ", paste(head(one_side, 10), collapse = ", "),

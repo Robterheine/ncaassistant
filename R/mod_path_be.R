@@ -39,9 +39,14 @@ path_be_ui <- function(id) {
               selectInput(ns("admin_route"),
                           tagList("Route of administration", help_admin_route),
                           choices = c("Oral / IM / SC (extravascular)" = "extravascular",
-                                      "IV Bolus (injected into vein at once)" = "iv_bolus")),
-              # Note: IV Infusion is not supported in BE analysis (no paired
-              # infusion duration per treatment period).
+                                      "IV Bolus (injected into vein at once)" = "iv_bolus",
+                                      "IV Infusion (drip over time)" = "iv_infusion")),
+              conditionalPanel(
+                condition = sprintf("input['%s'] == 'iv_infusion'", ns("admin_route")),
+                numericInput(ns("inf_dur"),
+                             "Infusion duration (same unit as Time)",
+                             value = 0.5, min = 0.01, step = 0.25)
+              ),
               
               radioButtons(ns("dose_source"), "Dose information",
                            choices = c(
@@ -240,6 +245,7 @@ path_be_ui <- function(id) {
               uiOutput(ns("cov_caption")),
               DTOutput(ns("ci_table")),
               uiOutput(ns("scaled_explain")),
+              uiOutput(ns("tmax_summary_ui")),
               uiOutput(ns("sensitivity_ui")),
               tags$p(class = "text-muted small mt-2",
                      icon("circle-info", class = "me-1"),
@@ -509,7 +515,7 @@ path_be_server <- function(id, shared) {
     # The parameters to compare are not watched: after a run their boxes are
     # set to what was compared, and each result row names its parameter
     clear_result_on_change(
-      reactive(list(input$admin_route, input$dose, input$dose_source, input$is_ss, input$tau, input$ctau_window,
+      reactive(list(input$admin_route, input$inf_dur, input$dose, input$dose_source, input$is_ss, input$tau, input$ctau_window,
                     input$dose_unit, input$time_unit, input$conc_unit, input$trap_method,
                     input$r2adj_be, input$mw, input$be_design, input$be_reference, input$model_type,
                     input$log_transform, input$ci_level, input$be_lower, input$be_upper,
@@ -546,7 +552,7 @@ path_be_server <- function(id, shared) {
                          type = "error", duration = NULL); return()
       }
       if (nr > 10000) {
-        showNotification("Large dataset — analysis may take a moment.", type = "warning", duration = 5)
+        showNotification("Large dataset, analysis may take a moment.", type = "warning", duration = 5)
       }
       
       cm <- shared$col_map
@@ -581,8 +587,9 @@ path_be_server <- function(id, shared) {
       }
       
       # Validate IV infusion duration
-      if (input$admin_route == "iv_infusion") {
-        showNotification("IV infusion is not supported in the BE module. Select Oral/IM/SC or IV Bolus.",
+      if (identical(input$admin_route, "iv_infusion") &&
+          (is.null(input$inf_dur) || is.na(input$inf_dur) || input$inf_dur <= 0)) {
+        showNotification("Please enter a valid infusion duration (greater than 0).",
                          type = "error", duration = NULL)
         return()
       }
@@ -609,7 +616,7 @@ path_be_server <- function(id, shared) {
         settings <- list(
           admin_route = input$admin_route,
           dose = if (use_data_dose) NA else input$dose,
-          infusion_duration = 0,
+          infusion_duration = if (identical(input$admin_route, "iv_infusion")) input$inf_dur else 0,
           is_steady_state = isTRUE(input$is_ss), tau = input$tau, ctau_window = input$ctau_window,
           dose_unit = input$dose_unit,
           time_unit = input$time_unit,
@@ -954,6 +961,36 @@ path_be_server <- function(id, shared) {
                })))
     })
 
+    # Non-parametric descriptive summary when Tmax is in the comparison
+    output$tmax_summary_ui <- renderUI({
+      r <- be_result(); nca_r <- be_nca_result(); rs <- be_run_settings()
+      if (is.null(r) || is.null(nca_r) || !"TMAX" %in% r$ci_table$Parameter) return(NULL)
+      bd <- tryCatch(build_be_data(nca_r, shared$pk_data, shared$col_map,
+                                   reference = rs$be$reference, exclusions = shared$exclusions),
+                     error = function(e) NULL)
+      if (is.null(bd)) return(NULL)
+      tu <- if (!is.null(rs$nca$time_unit)) rs$nca$time_unit else input$time_unit
+      ts <- be_tmax_summary(bd$data, trt_col = bd$trt_col, subj_col = bd$subj_col,
+                            design = r$design, time_unit = tu)
+      if (is.null(ts)) return(NULL)
+      paired_txt <- if (ts$paired_n >= 2L && is.finite(ts$hl_diff)) {
+        ci_part <- if (is.finite(ts$hl_lo) && is.finite(ts$hl_hi))
+          sprintf(" (distribution-free interval: %+.2f to %+.2f %s)", ts$hl_lo, ts$hl_hi, ts$unit) else ""
+        p_part <- if (is.finite(ts$p_wilcox)) sprintf(", Wilcoxon signed-rank p = %.3f", ts$p_wilcox) else ""
+        sprintf(" Paired Hodges-Lehmann median difference (%s minus %s, n = %d): %+.2f %s%s%s.",
+                ts$test, ts$reference, ts$paired_n, ts$hl_diff, ts$unit, ci_part, p_part)
+      } else ""
+      tags$div(
+        class = "alert alert-light py-2 small mt-2 mb-1",
+        style = "border-left: 3px solid #3498DB;",
+        tags$strong("Non-parametric Tmax summary (descriptive): "),
+        sprintf("%s median %.2f %s (range %.2f to %.2f, n = %d); %s median %.2f %s (range %.2f to %.2f, n = %d).%s",
+                ts$test, ts$median_test, ts$unit, ts$min_test, ts$max_test, ts$n_test,
+                ts$reference, ts$median_ref, ts$unit, ts$min_ref, ts$max_ref, ts$n_ref,
+                paired_txt)
+      )
+    })
+
     # Which covariates the primary interval is adjusted for
     output$cov_caption <- renderUI({
       cv <- be_result()$covariates
@@ -1224,13 +1261,14 @@ path_be_server <- function(id, shared) {
              card_body(renderTable({
                df <- as.data.frame(aov_list[[param]])
                df$Source <- rownames(df)
-               # Rename ANOVA columns
+               # Rename ANOVA columns (both drop1 and lme marginal formats)
                nm <- names(df)
-               nm[nm == "Df"]      <- "df"
-               nm[nm == "Sum Sq"]  <- "Sum of Squares"
-               nm[nm == "Mean Sq"] <- "Mean Square"
-               nm[nm == "F value"] <- "F statistic"
-               nm[nm == "Pr(>F)"]  <- "p-value"
+               nm[nm %in% c("Df", "numDF")]         <- "df"
+               nm[nm == "denDF"]                    <- "Error df"
+               nm[nm %in% c("Sum Sq", "Sum of Sq")] <- "Sum of Squares"
+               nm[nm == "Mean Sq"]                  <- "Mean Square"
+               nm[nm %in% c("F value", "F-value")]  <- "F statistic"
+               nm[nm == "Pr(>F)"]                   <- "p-value"
                names(df) <- nm
                df[, c("Source", setdiff(nm, "Source"))]
              }, digits = 4, striped = TRUE, hover = TRUE)))
@@ -1533,6 +1571,12 @@ path_be_server <- function(id, shared) {
           addWorksheet(wb, "NCA_Parameters")
           writeData(wb, "NCA_Parameters", rename_nca_columns(add_flag_text(be_nca_result(), lz_rules(be_nca_settings())),
                     units = list(dose = input$dose_unit, time = input$time_unit, conc = input$conc_unit)))
+          s_pk <- be_pk_summary_sheet(be_nca_result(), params = be_result()$ci_table$Parameter,
+                                      units = list(dose = input$dose_unit, time = input$time_unit, conc = input$conc_unit))
+          if (!is.null(s_pk)) {
+            addWorksheet(wb, "Summary_Statistics")
+            writeData(wb, "Summary_Statistics", rename_summary_columns(s_pk))
+          }
         }
         if (!is.null(be_nca_result())) {
           r <- be_nca_result()
@@ -1601,6 +1645,7 @@ path_be_server <- function(id, shared) {
           adnca_rec <- if (identical(si$door, "adnca")) si$adnca else NULL
           
           fallback_dir <- NULL; copy_note <- NULL
+          on.exit(if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE), add = TRUE)
           if (is.null(original_path) || !file.exists(original_path)) {
             copy_note <- fallback_copy_note(original_name)
             original_path <- fallback_copy_path(original_name)
@@ -1639,7 +1684,6 @@ path_be_server <- function(id, shared) {
           gxp_record_done(file, record_file_name(), "be", input$record_study, rec_out,
                           data_sha256 = gxp_data_sha256(shared$study_info))
           notify_reproduction(rec_out)
-          if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE)
         })
       }
     )

@@ -276,14 +276,16 @@ interlock_mixed_analytes <- function(data, col_map) {
   cand <- setdiff(names(data)[grepl("^(analyte|analyt|paramcd|param|pctestcd|pctest|compound|matrix|pcspec|specimen)$",
                                     names(data), ignore.case = TRUE)], unlist(col_map))
   multi <- cand[vapply(cand, function(cc) {
-    n <- tapply(as.character(data[[cc]]), as.character(data[[sc]]), function(v) length(unique(v[!is.na(v) & v != ""])))
-    any(n > 1)
+    v <- trimws(as.character(data[[cc]]))
+    length(unique(v[!is.na(v) & v != ""])) > 1L
   }, logical(1))]
   if (length(multi) == 0) return(.no_findings())
+  v1 <- trimws(as.character(data[[multi[1]]]))
+  vals1 <- unique(v1[!is.na(v1) & v1 != ""])
   .finding("ERROR", "Structure",
-    paste0("Column '", multi[1], "' holds more than one value per subject (",
-           paste(head(unique(as.character(data[[multi[1]]])), 5), collapse = ", "), ")"),
+    paste0("Column '", multi[1], "' holds more than one analyte or matrix (",
+           paste(head(vals1, 5), collapse = ", "), ")"),
     if (length(multi) > 1) paste0("Also: ", paste(multi[-1], collapse = ", ")) else "",
-    paste0("Several analytes or matrices in one concentration column are analysed as one mixed profile. ",
+    paste0("Several analytes or matrices in one concentration column cannot be analysed together. ",
            "Filter the file to one analyte and one matrix, and analyse each separately."))
 }

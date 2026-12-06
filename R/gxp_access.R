@@ -220,6 +220,7 @@ gxp_count_failure <- function(session, trigger) {
   session$userData$gxp_failures <- n
   if (n >= GXP_MAX_ATTEMPTS) {
     gxp_alert(trigger, gxp_user(session)$user, sprintf("%d failed attempts in one session", n), session = session)
+    gxp_end_token(session)
     session$close()
   }
   GXP_MAX_ATTEMPTS - n
@@ -236,6 +237,9 @@ gxp_password_submit <- function(input, session) {
   if (!current_ok) {
     gxp_guard("password_change_failed", object = u,
               details = list(attempt = .or(session$userData$gxp_failures, 0L) + 1L), session = session)
+    tr_now <- tryCatch(audit_read(), error = function(e) NULL)
+    if (!is.null(tr_now) && gxp_failed_since(u, tr_now) == GXP_PWD_FAILURE_LIMIT)
+      gxp_alert("account_locked", u, sprintf("after %d failed password attempts", GXP_PWD_FAILURE_LIMIT), session = session)
     left <- gxp_count_failure(session, "password_change_failures")
     return(msg(sprintf("The current password is incorrect. %d %s left before you are signed out.", left, if (left == 1) "attempt" else "attempts")))
   }
@@ -252,7 +256,7 @@ gxp_password_submit <- function(input, session) {
       store$credentials$is_hashed_password[i] <- FALSE
       j <- store$pwd_mngt$user == u
       store$pwd_mngt$must_change[j] <- "FALSE"; store$pwd_mngt$have_changed[j] <- "TRUE"
-      store$pwd_mngt$date_change[j] <- as.character(Sys.Date())
+      store$pwd_mngt$date_change[j] <- as.character(gxp_utc_today())
       store
     })
     TRUE

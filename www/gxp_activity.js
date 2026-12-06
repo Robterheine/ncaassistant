@@ -15,7 +15,8 @@
   function activity() {
     last = Date.now();
     hide();
-    if (last - lastSent > 60000) send();
+    var serverLeft = lastSent > 0 ? timeoutMs - (last - lastSent) : 0;
+    if (last - lastSent > 60000 || serverLeft <= warnMs + 15000) send();
   }
   function hide() { if (box) { box.remove(); box = null; } }
   function show(left) {

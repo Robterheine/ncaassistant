@@ -46,7 +46,7 @@ path_single_nca_ui <- function(id) {
           tags$p(class = "text-muted small",
                  "Type your time points and matching concentrations below, ",
                  "one value per line. Both columns must have the same number of lines. ",
-                 "Example values are shown \u2014 replace with your own data."),
+                 "Example values are shown - replace with your own data."),
           if (gxp_enabled()) tags$p(class = "text-muted small",
                                     "Typed values are marked on the record for the reviewer to check against the source."),
           layout_columns(
@@ -178,7 +178,10 @@ path_single_nca_ui <- function(id) {
                                  choices = NULL),
               actionButton(ns("lz_recalc"), "Recalculate",
                            class = "btn-outline-primary btn-sm w-100",
-                           icon = icon("refresh"))
+                           icon = icon("refresh")),
+              actionButton(ns("lz_reset"), "Remove override (automatic fit)",
+                           class = "btn-outline-secondary btn-sm w-100 mt-1",
+                           icon = icon("rotate-left"))
             )
           )
         )
@@ -219,7 +222,7 @@ path_single_nca_server <- function(id, shared) {
     }, ignoreInit = TRUE)
     observeEvent(input$data_mode, { nca_res(NULL); local$lz_override <- NULL }, ignoreInit = TRUE)
     observeEvent(shared$pk_data, { nca_res(NULL); local$lz_override <- NULL }, ignoreInit = TRUE)
-    observeEvent(input$btn_use_manual, { local$lz_override <- NULL }, ignoreInit = TRUE)
+    observeEvent(input$btn_use_manual, { nca_res(NULL); local$lz_override <- NULL }, ignoreInit = TRUE)
     
     # Auto-fill dose from data when profile or dataset changes
     observeEvent(list(shared$pk_data, input$sel_profile), {
@@ -281,7 +284,7 @@ path_single_nca_server <- function(id, shared) {
         return(tags$span(class = "text-danger small", "No concentration values found"))
       if (p$nt != p$nc)
         return(tags$span(class = "text-danger small",
-                         paste0(p$nt, " times vs ", p$nc, " concs — must match")))
+                         paste0(p$nt, " times vs ", p$nc, " concs - must match")))
       if (p$nt < 3)
         return(tags$span(class = "text-warning small", "Need at least 3 points"))
       if (sum(is.na(p$time)) > 0)
@@ -294,7 +297,7 @@ path_single_nca_server <- function(id, shared) {
         tags$span(class = "text-success small",
                   icon("check"), paste0(" ", p$nt, " points ready"))
       else
-        tags$span(class = "text-danger small", "Data not valid — check values")
+        tags$span(class = "text-danger small", "Data not valid - check values")
     })
     
     observeEvent(input$btn_use_manual, {
@@ -496,15 +499,16 @@ path_single_nca_server <- function(id, shared) {
       notes <- character(0)
       r <- tryCatch(withCallingHandlers(run_single_nca(t_num, c_num, settings, is_blq = d$is_blq),
                                         warning = function(w) {
-                                          if (startsWith(conditionMessage(w), "Partial AUC")) {
-                                            notes <<- c(notes, conditionMessage(w))
+                                          msg <- conditionMessage(w)
+                                          if (startsWith(msg, "Partial AUC") || startsWith(msg, "Steady state:")) {
+                                            notes <<- c(notes, msg)
                                             invokeRestart("muffleWarning")
                                           }
                                         }),
                      error = function(e) { showNotification(paste("Error:", e$message), type="error", duration = NULL); NULL })
       pauc_notes(notes)
       if (length(notes) > 0)
-        showNotification("Partial AUCs: see the notes under the PK parameters.", type = "warning", duration = 8)
+        showNotification("Analysis notes: see the notes under the PK parameters.", type = "warning", duration = 8)
       shared$partial_aucs <- settings$partial_aucs
       
       if (!is.null(r) && below_r2_threshold(r["R2ADJ"], input$r2adj)) {
@@ -528,53 +532,131 @@ path_single_nca_server <- function(id, shared) {
       cdisc_codes_ui(names(r), input$admin_route, isTRUE(input$is_ss))
     })
 
+    trapezoid_table_ui <- function(time_vec, conc_vec, trap_method, time_unit, conc_unit) {
+      t_num <- suppressWarnings(as.numeric(as.character(time_vec)))
+      c_num <- suppressWarnings(as.numeric(as.character(conc_vec)))
+      ok <- is.finite(t_num) & is.finite(c_num)
+      t_num <- t_num[ok]; c_num <- c_num[ok]
+      if (length(t_num) < 2) return(NULL)
+      ord <- order(t_num)
+      t_num <- t_num[ord]; c_num <- c_num[ord]
+      n_seg <- length(t_num) - 1L
+      dt_vec <- diff(t_num)
+      dauc <- numeric(n_seg)
+      meth <- character(n_seg)
+      use_log <- identical(trap_method, "log")
+      for (i in seq_len(n_seg)) {
+        c1 <- c_num[i]; c2 <- c_num[i + 1L]; dt <- dt_vec[i]
+        if (dt <= 0) {
+          dauc[i] <- 0; meth[i] <- "Same time"
+        } else if (use_log && c1 > 0 && c2 > 0 && c2 < c1) {
+          dauc[i] <- (c1 - c2) * dt / log(c1 / c2)
+          meth[i] <- "Log-down"
+        } else {
+          dauc[i] <- 0.5 * (c1 + c2) * dt
+          meth[i] <- "Linear"
+        }
+      }
+      cum_auc <- cumsum(dauc)
+      auc_u <- paste0(conc_unit, "*", time_unit)
+      t_rows <- lapply(seq_len(n_seg), function(i) {
+        tags$tr(
+          tags$td(paste0(signif(t_num[i], 4), " - ", signif(t_num[i + 1L], 4))),
+          tags$td(signif(c_num[i], 4)),
+          tags$td(signif(c_num[i + 1L], 4)),
+          tags$td(meth[i]),
+          tags$td(signif(dauc[i], 4)),
+          tags$td(signif(cum_auc[i], 4))
+        )
+      })
+      tags$details(
+        class = "mt-2 small",
+        tags$summary(class = "text-primary", style = "cursor: pointer;",
+                     "Step-by-step trapezoid breakdown"),
+        tags$div(
+          class = "table-responsive mt-2",
+          tags$table(
+            class = "table table-sm table-striped mb-1",
+            style = "font-size: 0.78rem;",
+            tags$thead(tags$tr(
+              tags$th(paste0("Interval (", time_unit, ")")),
+              tags$th(paste0("C1 (", conc_unit, ")")),
+              tags$th(paste0("C2 (", conc_unit, ")")),
+              tags$th("Rule"),
+              tags$th(paste0("Segment AUC (", auc_u, ")")),
+              tags$th(paste0("Cumulative AUC (", auc_u, ")"))
+            )),
+            tags$tbody(t_rows)
+          )
+        )
+      )
+    }
+
     output$nca_card <- renderUI({
       r <- nca_res()
       if (is.null(r)) return(tags$p(class="text-muted", "Click 'Run PK Analysis'."))
-      sg <- function(n) { v <- r[n]; if (is.na(v)) "\u2014" else signif(as.numeric(v), 4) }
+      sg <- function(n) { v <- r[n]; if (is.na(v)) "-" else signif(as.numeric(v), 4) }
+      u_lbl <- function(n) parameter_unit(n, dose_unit = input$dose_unit,
+                                          time_unit = input$time_unit,
+                                          conc_unit = input$conc_unit)
+      u_cell <- function(n) tags$td(class = "text-muted small", u_lbl(n))
       
       # Common rows
       rows <- tagList(
-        tags$tr(tags$td("Peak concentration (Cmax):"), tags$td(tags$strong(sg("CMAX")))),
-        tags$tr(tags$td("Time of peak (Tmax):"), tags$td(tags$strong(sg("TMAX")))),
-        tags$tr(tags$td("AUC to last point:"), tags$td(tags$strong(sg("AUCLST"))))
+        if ("C0" %in% names(r) && identical(input$admin_route, "iv_bolus"))
+          tags$tr(tags$td("Back-extrapolated C0:"), tags$td(tags$strong(sg("C0"))), u_cell("C0")),
+        tags$tr(tags$td("Peak concentration (Cmax):"), tags$td(tags$strong(sg("CMAX"))), u_cell("CMAX")),
+        tags$tr(tags$td("Time of peak (Tmax):"), tags$td(tags$strong(sg("TMAX"))), u_cell("TMAX")),
+        tags$tr(tags$td("AUC to last point:"), tags$td(tags$strong(sg("AUCLST"))), u_cell("AUCLST"))
       )
       
       if (isTRUE(input$is_ss)) {
         # Steady-state specific
         rows <- tagList(rows,
           tags$tr(tags$td("AUC within dosing interval (AUC\u03C4):"),
-                  tags$td(tags$strong(sg("AUCTAU")))),
+                  tags$td(tags$strong(sg("AUCTAU"))), u_cell("AUCTAU")),
           tags$tr(tags$td("Dosing interval (\u03C4):"),
-                  tags$td(tags$strong(sg("TAU")))),
+                  tags$td(tags$strong(sg("TAU"))), u_cell("TAU")),
           tags$tr(tags$td("Average concentration (Cavg = AUC\u03C4 / \u03C4):"),
-                  tags$td(tags$strong(sg("CAVG")))),
+                  tags$td(tags$strong(sg("CAVG"))), u_cell("CAVG")),
           tags$tr(tags$td("Trough concentration (Cmin):"),
-                  tags$td(tags$strong(sg("CMIN_SS")))),
+                  tags$td(tags$strong(sg("CMIN_SS"))), u_cell("CMIN_SS")),
+          if ("CTAU_SS" %in% names(r))
+            tags$tr(tags$td("Concentration at \u03C4 (C\u03C4):"),
+                    tags$td(tags$strong(sg("CTAU_SS"))), u_cell("CTAU_SS")),
           tags$tr(tags$td("Peak-trough fluctuation (%):"),
-                  tags$td(tags$strong(sg("FLUCTP")))),
+                  tags$td(tags$strong(sg("FLUCTP"))), u_cell("FLUCTP")),
           tags$tr(tags$td("Swing ((Cmax \u2212 Cmin) / Cmin):"),
-                  tags$td(tags$strong(sg("SWING"))))
+                  tags$td(tags$strong(sg("SWING"))), u_cell("SWING")),
+          if ("AUCTAU_PCTEXT" %in% names(r) && !is.na(suppressWarnings(as.numeric(r["AUCTAU_PCTEXT"]))))
+            tags$tr(tags$td("AUC\u03C4 % extrapolated:"),
+                    tags$td(tags$strong(sg("AUCTAU_PCTEXT"))), u_cell("AUCTAU_PCTEXT"))
         )
       } else {
         # Single-dose specific
         rows <- tagList(rows,
-          tags$tr(tags$td("AUC to infinity:"), tags$td(tags$strong(sg("AUCIFO"))))
+          tags$tr(tags$td("AUC to infinity:"), tags$td(tags$strong(sg("AUCIFO"))), u_cell("AUCIFO"))
         )
       }
       
       # Always show these
       rows <- tagList(rows,
-        tags$tr(tags$td("Terminal half-life:"), tags$td(tags$strong(sg("LAMZHL")))),
+        tags$tr(tags$td("Terminal half-life:"), tags$td(tags$strong(sg("LAMZHL"))), u_cell("LAMZHL")),
         # NonCompart names clearance and volume by route: CLFO/VZFO after
         # extravascular dosing, CLO/VZO after IV
         if ("CLO" %in% names(r)) tagList(
-          tags$tr(tags$td("Clearance (CL):"), tags$td(tags$strong(sg("CLO")))),
-          tags$tr(tags$td("Volume of distribution (Vz):"), tags$td(tags$strong(sg("VZO")))))
+          tags$tr(tags$td("Clearance (CL):"), tags$td(tags$strong(sg("CLO"))), u_cell("CLO")),
+          tags$tr(tags$td("Volume of distribution (Vz):"), tags$td(tags$strong(sg("VZO"))), u_cell("VZO")),
+          if ("VSSO" %in% names(r) && !isTRUE(input$is_ss))
+            tags$tr(tags$td("Volume at steady state (Vss):"), tags$td(tags$strong(sg("VSSO"))), u_cell("VSSO")))
         else tagList(
-          tags$tr(tags$td("Clearance (CL/F):"), tags$td(tags$strong(sg("CLFO")))),
-          tags$tr(tags$td("Volume of distribution (Vz/F):"), tags$td(tags$strong(sg("VZFO"))))),
-        tags$tr(tags$td("R\u00B2 of terminal fit:"), tags$td(tags$strong(sg("R2ADJ"))))
+          tags$tr(tags$td("Clearance (CL/F):"), tags$td(tags$strong(sg("CLFO"))), u_cell("CLFO")),
+          tags$tr(tags$td("Volume of distribution (Vz/F):"), tags$td(tags$strong(sg("VZFO"))), u_cell("VZFO"))),
+        if (!isTRUE(input$is_ss) && "MRTIVIFO" %in% names(r))
+          tags$tr(tags$td("Mean residence time (MRT):"), tags$td(tags$strong(sg("MRTIVIFO"))), u_cell("MRTIVIFO"))
+        else if (!isTRUE(input$is_ss) && "MRTEVIFO" %in% names(r))
+          tags$tr(tags$td("Mean residence time (MRT):"), tags$td(tags$strong(sg("MRTEVIFO"))), u_cell("MRTEVIFO")),
+        tags$tr(tags$td("R\u00B2 of terminal fit:"), tags$td(tags$strong(sg("R2ADJ"))), u_cell("R2ADJ"))
       )
       
       # AUCPEO flag: show % extrapolated when lambda-z was estimated.
@@ -593,16 +675,22 @@ path_single_nca_server <- function(id, shared) {
           aucpeo_cell <- tags$td(tags$strong(aucpeo_display))
         }
         rows <- tagList(rows,
-          tags$tr(tags$td("AUC % extrapolated:"), aucpeo_cell)
+          tags$tr(tags$td("AUC % extrapolated:"), aucpeo_cell, u_cell("AUCPEO"))
         )
       }
       
       for (p in partial_auc_cols(names(r)))
-        rows <- tagList(rows, tags$tr(tags$td(paste0(friendly_name(p), ":")), tags$td(tags$strong(sg(p)))))
+        rows <- tagList(rows, tags$tr(tags$td(paste0(friendly_name(p), ":")), tags$td(tags$strong(sg(p))), u_cell(p)))
+
+      d_cur <- tryCatch(tc(), error = function(e) NULL)
+      trap_ui <- if (!is.null(d_cur))
+        trapezoid_table_ui(d_cur$time, d_cur$conc, input$trap_method, input$time_unit, input$conc_unit)
+      else NULL
 
       tagList(tags$table(class = "table table-sm table-borderless",
                          style = "font-size: 0.85rem;", rows),
-              partial_auc_notes_ui(pauc_notes()))
+              partial_auc_notes_ui(pauc_notes()),
+              trap_ui)
     })
     
     # Lambda Z
@@ -693,12 +781,38 @@ path_single_nca_server <- function(id, shared) {
       }
     })
     
+    rerun_single_with_override <- function(t_sel = NULL) {
+      if (is.null(nca_res())) return()
+      d <- tc()
+      t_num <- suppressWarnings(as.numeric(as.character(d$time)))
+      c_num <- suppressWarnings(as.numeric(as.character(d$conc)))
+      r <- tryCatch(suppressWarnings(run_single_nca(t_num, c_num, single_settings(), time_used = t_sel,
+                                                    is_blq = d$is_blq)),
+                    error = function(e) NULL)
+      if (!is.null(r) && gxp_guard("analysis_run", object = "one subject", sha256 = single_data_sha256(t_num, c_num),
+                                   details = list(trigger = "half-life override", path = "single_nca",
+                                                  profile = if (identical(input$data_mode, "manual")) NULL else input$sel_profile,
+                                                  time_used = t_sel, settings = single_settings()))) {
+        nca_res(r)
+      }
+    }
+
+    observeEvent(input$lz_reset, {
+      if (is.null(local$lz_override)) {
+        showNotification("This profile has no override.", type = "message", duration = 4)
+        return()
+      }
+      local$lz_override <- NULL
+      rerun_single_with_override(NULL)
+      showNotification("Override removed: this profile uses the automatic fit again.", type = "message", duration = 5)
+    })
+
     # === RECALCULATE LAMBDA Z FROM USER-SELECTED POINTS ===================
     observeEvent(input$lz_recalc, {
       d <- tc(); req(length(d$time) >= 2)
       sel_idx <- as.integer(input$lz_points)
       
-      # Shared computation via helper — validation, regression, R²
+      # Shared computation via helper - validation, regression, R2
       lz_calc <- recalculate_lambda_z(d$time, d$conc, sel_idx, is_blq = d$is_blq)
       
       if (!is.null(lz_calc$error)) {
@@ -710,7 +824,6 @@ path_single_nca_server <- function(id, shared) {
       }
       
       override <- lz_calc$result
-      lambda_z_new  <- override$lambda_z
       half_life_new <- override$half_life
       r2adj         <- override$r2adj
       n_pts         <- override$n_points
@@ -718,23 +831,7 @@ path_single_nca_server <- function(id, shared) {
       
       # Store override (field names must match what lz_plot/lz_status consume)
       local$lz_override <- override
-      
-      # Recompute with NonCompart on the chosen points: the slope and every
-      # dependent parameter (AUCinf, CL, V, MRT, ...) with NonCompart's units,
-      # identical to the batch analysis and the reproduction script.
-      if (!is.null(nca_res())) {
-        t_num <- suppressWarnings(as.numeric(as.character(d$time)))
-        c_num <- suppressWarnings(as.numeric(as.character(d$conc)))
-        r <- tryCatch(suppressWarnings(run_single_nca(t_num, c_num, single_settings(), time_used = t_sel,
-                                                      is_blq = d$is_blq)),
-                      error = function(e) NULL)
-        if (!is.null(r) && gxp_guard("analysis_run", object = "one subject", sha256 = single_data_sha256(t_num, c_num),
-                                     details = list(trigger = "half-life override", path = "single_nca",
-                                                    profile = input$sel_profile, time_used = t_sel,
-                                                    settings = single_settings()))) {
-          nca_res(r)
-        }
-      }
+      rerun_single_with_override(t_sel)
       
       showNotification(
         sprintf(paste0("Recalculated: t\u00BD = %.3f ", input$time_unit, " (%s, %d points)"),
@@ -751,9 +848,13 @@ path_single_nca_server <- function(id, shared) {
         r <- nca_res()
         if (!is.null(r)) {
           df <- data.frame(
-            Parameter = sapply(names(r), friendly_name),
+            Parameter    = vapply(names(r), friendly_name, character(1)),
             Abbreviation = names(r),
-            Value = as.character(r)
+            Value        = suppressWarnings(as.numeric(r)),
+            Unit         = unname(parameter_unit(names(r), dose_unit = input$dose_unit,
+                                                 time_unit = input$time_unit,
+                                                 conc_unit = input$conc_unit)),
+            stringsAsFactors = FALSE
           )
           write.csv(df, file, row.names = FALSE)
           gxp_export_done(file, paste0("NCA_single_", Sys.Date(), ".csv"), "csv",
@@ -762,7 +863,7 @@ path_single_nca_server <- function(id, shared) {
       }
     )
     
-    # Analysis Record panel — appears once a PK analysis has been run
+    # Analysis Record panel - appears once a PK analysis has been run
     output$record_panel <- renderUI({
       req(nca_res())
       analysis_record_ui(
@@ -773,7 +874,7 @@ path_single_nca_server <- function(id, shared) {
           "adjustment), a SHA-256 data-integrity hash, and an HTML summary."))
     })
 
-    # Complete Analysis Record for single subject — shared engine
+    # Complete Analysis Record for single subject - shared engine
     record_file_name <- function() {
       study <- if (nchar(input$record_study) > 0)
         gsub("[^A-Za-z0-9_-]", "_", input$record_study) else "Single_NCA"
@@ -803,6 +904,20 @@ path_single_nca_server <- function(id, shared) {
             !is.null(shared$study_info) && !is.null(shared$study_info$file_name)
           original_name <- if (has_file) shared$study_info$file_name else "manual_entry.csv"
           original_path <- if (has_file) shared$study_info$file_path else NULL
+          read_args <- if (has_file) shared$study_info$read_args else NULL
+          adnca_rec <- if (has_file && identical(shared$study_info$door, "adnca"))
+            shared$study_info$adnca else NULL
+
+          fallback_dir <- NULL
+          on.exit(if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE), add = TRUE)
+          if (has_file && (is.null(original_path) || !file.exists(original_path))) {
+            original_path <- fallback_copy_path(original_name)
+            fallback_dir <- dirname(original_path)
+            original_name <- basename(original_path)
+            read_args <- if (!is.null(shared$raw_data))
+              write_record_fallback(shared$raw_data, original_path, read_args) else list()
+            adnca_rec <- NULL
+          }
 
           # BLQ handling actually applied (from the upload step), else none
           blq_rule <- if (has_file && !is.null(shared$study_info$blq_rule))
@@ -845,9 +960,9 @@ path_single_nca_server <- function(id, shared) {
             study_name         = if (nchar(input$record_study) > 0) input$record_study else "Untitled Study",
             lz_override        = lz_override,
             col_map            = if (has_file) shared$col_map else NULL,
-            read_args          = if (has_file) shared$study_info$read_args else NULL,
-            adnca              = if (has_file && identical(shared$study_info$door, "adnca"))
-                                   shared$study_info$adnca else NULL
+            read_args          = read_args,
+            adnca              = adnca_rec,
+            is_blq             = d$is_blq
           )
           gxp_record_done(file, record_file_name(), "single_nca", input$record_study, rec_out,
                           data_sha256 = .or(local$gxp_data_sha, NA_character_))

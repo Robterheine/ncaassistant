@@ -24,7 +24,7 @@ zip_record_dir <- function(rec_dir, output_path) {
 
   tryCatch({
     res <- system2("zip",
-                   args   = c("-j", shQuote(abs_output), shQuote(files_to_zip)),
+                   args   = c("-j", shQuote(abs_output), "--", shQuote(files_to_zip)),
                    stdout = FALSE, stderr = FALSE)
     if (!is.null(res) && res != 0) stop("system zip returned non-zero exit")
     res
@@ -164,7 +164,7 @@ generate_summary_html <- function(settings, col_map, file_name, file_hash,
     "rule1" = "Rule 1 (Standard): Pre-first-quantifiable = 0, post-last-quantifiable = missing",
     "rule2" = "Rule 2: All BLQ = 0",
     "rule3" = "Rule 3: All BLQ excluded",
-    "rule4" = "Rule 4: All BLQ = LLOQ/2",
+    "rule4" = "Rule 4: Pre-dose = 0; before/between quantifiable = LLOQ/2; post-last-quantifiable = missing",
     "rule5" = "Rule 5: Pre-Cmax = 0, post-Cmax = missing",
     "rule6" = "Rule 6: BLQ before first quantifiable = LLOQ/2, other BLQ = 0",
     blq_rule
@@ -184,7 +184,7 @@ generate_summary_html <- function(settings, col_map, file_name, file_hash,
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Analysis Record — ', htmltools::htmlEscape(study_name), '</title>
+<title>Analysis Record - ', htmltools::htmlEscape(study_name), '</title>
 <style>
   body { font-family: "Segoe UI", Calibri, Arial, sans-serif; max-width: 800px;
          margin: 2rem auto; padding: 0 1rem; color: #2C3E50; font-size: 14px; line-height: 1.6; }
@@ -236,7 +236,7 @@ recomputed by the script.', '
 <table>
 <tr><th>Study name</th><td>', htmltools::htmlEscape(study_name), '</td></tr>
 <tr><th>Analyst</th><td>', htmltools::htmlEscape(analyst), '</td></tr>
-<tr><th>Analysis type</th><td>', analysis_type, '</td></tr>
+<tr><th>Analysis type</th><td>', esc(analysis_type), '</td></tr>
 <tr><th>Date &amp; time</th><td>', format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"), '</td></tr>
 <tr><th>Subjects</th><td>', n_subjects, '</td></tr>
 <tr><th>Observations</th><td>', n_obs, '</td></tr>
@@ -256,7 +256,7 @@ this analysis was performed.
 
 <h2>3. Analysis Settings</h2>
 <table>
-<tr><th>Route of administration</th><td>', route_desc, '</td></tr>',
+<tr><th>Route of administration</th><td>', esc(route_desc), '</td></tr>',
 if (settings$admin_route == "iv_infusion")
   paste0('<tr><th>Infusion duration</th><td>', settings$infusion_duration, ' ', esc(settings$time_unit), '</td></tr>') else "",
 '<tr><th>Dose</th><td>', if (length(settings$dose) > 1) paste(unique(settings$dose), collapse=", ") else settings$dose,
@@ -269,7 +269,7 @@ if (!is.null(pauc)) paste0('<tr><th>Partial AUC intervals</th><td>',
   '</td></tr>') else "", ' 
 <tr><th>Trapezoidal method</th><td>', trap_desc, '</td></tr>
 <tr><th>Min R&sup2; for half-life</th><td>', settings$r2adj_threshold, '</td></tr>
-<tr><th>BLQ handling</th><td>', blq_desc, '</td></tr>
+<tr><th>BLQ handling</th><td>', esc(blq_desc), '</td></tr>
 <tr><th>LLOQ</th><td>', lloq, ' ', esc(settings$conc_unit), '</td></tr>
 <tr><th>Units</th><td>Dose: ', esc(settings$dose_unit), ' | Time: ', esc(settings$time_unit),
   ' | Conc: ', esc(settings$conc_unit), '</td></tr>
@@ -315,7 +315,7 @@ estimate and no verdict, because zero cannot be log-transformed.' else "",
 ' The intervals are recorded as entered; the app cannot check that they were pre-specified in the
 protocol.</p>') else "",
 if (lloq > 0) paste0('<p>Concentrations below the LLOQ (', lloq, ' ', esc(settings$conc_unit),
-  ') were handled using ', blq_desc, '.</p>') else "",
+  ') were handled using ', esc(blq_desc), '.</p>') else "",
 '
 
 <h2>6. Software Environment</h2>
@@ -339,7 +339,7 @@ if (lloq > 0) paste0('<p>Concentrations below the LLOQ (', lloq, ' ', esc(settin
 <code>setwd("path/to/your/folder")</code></li>
 <li>Run the script:<br>
 <code>source("reproduce_analysis.R")</code></li>
-<li>The script installs any missing packages automatically, produces
+<li>The script checks that required packages are installed, produces
 <code>reproduced_results.csv</code>, and <strong>automatically compares</strong> its
 output against the app\'s results (<code>app_results_reference.csv</code>, included),
 printing a <code>MATCH</code> / <code>DIFFERENT</code> verdict. It also re-checks the
@@ -429,7 +429,7 @@ together with the other files in this package.
 #'   the reproduction script recomputes the bioequivalence statistics too.
 create_analysis_record <- function(output_path, results, settings, col_map,
                                     original_file_path, original_file_name,
-                                    blq_rule, lloq, analyst = "Analyst",
+                                    blq_rule = "none", lloq = 0, analyst = "Analyst",
                                     study_name = "Untitled Study",
                                     summary_stats = NULL,
                                     be_results = NULL,
@@ -481,6 +481,13 @@ create_analysis_record <- function(output_path, results, settings, col_map,
     if (!is.null(summary_stats)) {
       openxlsx::addWorksheet(wb, "Summary_Statistics")
       openxlsx::writeData(wb, "Summary_Statistics", rename_summary_columns(summary_stats))
+    } else if (!is.null(be_results) && exists("be_pk_summary_sheet")) {
+      s_pk <- be_pk_summary_sheet(results, params = be_results$ci_table$Parameter,
+                                  units = list(dose = settings$dose_unit, time = settings$time_unit, conc = settings$conc_unit))
+      if (!is.null(s_pk)) {
+        openxlsx::addWorksheet(wb, "Summary_Statistics")
+        openxlsx::writeData(wb, "Summary_Statistics", rename_summary_columns(s_pk))
+      }
     }
     if (!is.null(be_results)) {
       openxlsx::addWorksheet(wb, "BE_Confidence_Intervals")
@@ -561,6 +568,7 @@ create_analysis_record <- function(output_path, results, settings, col_map,
                           if (!is.null(col_map$treatment)) "Treatment",
                           if (!is.null(col_map$period)) "Period"),
       admin_route     = settings$admin_route,
+      analyte_role    = settings$analyte_role %||% "parent",
       dose            = settings$dose,
       dose_source     = if (!is.null(settings$dose_source)) settings$dose_source else
                           if (length(settings$dose) > 1) "per_subject" else "single",
@@ -684,7 +692,8 @@ create_single_analysis_record <- function(output_path, result, settings,
                                            col_map = NULL,
                                            read_args = NULL,
                                            adnca = NULL,
-                                           data_source = NULL) {
+                                           data_source = NULL,
+                                           is_blq = NULL) {
 
   original_file_name <- basename(original_file_name)
   # A folder of its own: sessions share one R process (and its tempdir()),
@@ -709,20 +718,33 @@ create_single_analysis_record <- function(output_path, result, settings,
     file.copy(original_file_path, file.path(rec_dir, input_file), overwrite = TRUE)
   } else {
     input_file <- "manual_entry.csv"
-    write.csv(data.frame(Time = time_vec, Concentration = conc_vec),
-              file.path(rec_dir, input_file), row.names = FALSE)
+    man_df <- data.frame(
+      Time = suppressWarnings(as.numeric(as.character(time_vec))),
+      Concentration = suppressWarnings(as.numeric(as.character(conc_vec)))
+    )
+    if (!is.null(is_blq) && length(is_blq) == length(time_vec) && any(is_blq %in% TRUE)) {
+      man_df$Is_BLQ <- as.logical(is_blq)
+    }
+    write.csv(man_df, file.path(rec_dir, input_file), row.names = FALSE)
   }
   source_path <- file.path(rec_dir, input_file)
   data_sha256 <- sha256_or_na(source_path)
   pipeline_sha256 <- .ship_pipeline(rec_dir)
   shipped_adnca <- .ship_adnca(rec_dir, if (has_file) adnca else NULL, source_path)
 
-  # 1. Results Excel (friendly Parameter / Abbreviation / Value layout)
+  # 1. Results Excel (friendly Parameter / Abbreviation / Value / Unit layout)
   tryCatch({
+    units_col <- if (exists("parameter_unit")) {
+      parameter_unit(names(result),
+                     dose_unit = settings$dose_unit %||% "mg",
+                     time_unit = settings$time_unit %||% "h",
+                     conc_unit = settings$conc_unit %||% "ng/mL")
+    } else rep("", length(result))
     df <- data.frame(
       Parameter    = vapply(names(result), friendly_name, character(1)),
       Abbreviation = names(result),
-      Value        = as.character(result),
+      Value        = suppressWarnings(as.numeric(result)),
+      Unit         = unname(units_col),
       stringsAsFactors = FALSE
     )
     wb <- openxlsx::createWorkbook()
@@ -757,6 +779,7 @@ create_single_analysis_record <- function(output_path, result, settings,
       read_args       = if (is.null(read_args)) list() else read_args,
       column_mapping  = if (has_file) col_map else list(),
       admin_route     = settings$admin_route,
+      analyte_role    = settings$analyte_role %||% "parent",
       dose            = settings$dose,
       dose_unit       = settings$dose_unit,
       time_unit       = settings$time_unit,
@@ -769,9 +792,9 @@ create_single_analysis_record <- function(output_path, result, settings,
       r2adj_threshold = if (is.null(settings$r2adj_threshold)) 0.7 else settings$r2adj_threshold,
       lz_rules        = lz_rules(settings),
       mw              = if (is.null(settings$mw)) 0 else settings$mw,
-      blq_rule        = if (has_file) blq_rule else "none",
+      blq_rule        = if (has_file || lloq > 0) blq_rule else "none",
       exclusions      = if (has_file) as_exclusions(settings$exclusions) else as_exclusions(NULL),
-      lloq            = if (has_file) lloq else 0,
+      lloq            = if (has_file || lloq > 0) lloq else 0,
       packages = list(
         NonCompart = tryCatch(as.character(packageVersion("NonCompart")), error = function(e) "?"),
         nlme       = tryCatch(as.character(packageVersion("nlme")), error = function(e) "?"),
@@ -840,7 +863,7 @@ generate_viz_html <- function(viz_settings, col_map, file_name, file_hash,
 
   paste0('<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
-<title>Figure Record &mdash; ', htmltools::htmlEscape(study_name), '</title>
+<title>Figure Record - ', htmltools::htmlEscape(study_name), '</title>
 <style>
   body { font-family: "Segoe UI", Calibri, Arial, sans-serif; max-width: 800px;
          margin: 2rem auto; padding: 0 1rem; color: #2C3E50; font-size: 14px; line-height: 1.6; }
@@ -868,15 +891,15 @@ NCA Assistant app. The SHA-256 hash verifies the data file is unchanged.</div>
 <tr><th>Analyst</th><td>', htmltools::htmlEscape(analyst), '</td></tr>
 <tr><th>Analysis type</th><td>Figure / Visualization</td></tr>
 <tr><th>Date &amp; time</th><td>', format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"), '</td></tr>
-<tr><th>Subjects</th><td>', n_subjects, '</td></tr>
-<tr><th>Observations</th><td>', n_obs, '</td></tr>
+<tr><th>Subjects</th><td>', esc(n_subjects), '</td></tr>
+<tr><th>Observations</th><td>', esc(n_obs), '</td></tr>
 </table>
 
 <h2>2. Data File</h2>
 <table>
 <tr><th>File name</th><td><code>', htmltools::htmlEscape(file_name), '</code>',
   if (identical(data_source, "example")) ' (bundled example dataset)' else '', '</td></tr>
-<tr><th>SHA-256 hash</th><td><span class="hash">', file_hash, '</span></td></tr>
+<tr><th>SHA-256 hash</th><td><span class="hash">', esc(file_hash), '</span></td></tr>
 </table>
 
 <h2>3. Figure Settings</h2>
@@ -887,19 +910,19 @@ NCA Assistant app. The SHA-256 hash verifies the data file is unchanged.</div>
 <tr><th>Summary statistic</th><td>', esc(vs$summary_statistic %||% "geomean"), '</td></tr>
 <tr><th>Dose-normalized</th><td>', yn(vs$dose_normalized), '</td></tr>
 <tr><th>Colour palette</th><td>', esc(vs$colour_palette %||% "default"), '</td></tr>
-<tr><th>Figure size</th><td>', vs$figure_width_in %||% 7, ' &times; ',
-  vs$figure_height_in %||% 5, ' in @ ', vs$dpi %||% 300, ' DPI</td></tr>
-<tr><th>Export format</th><td>', toupper(vs$export_format %||% "png"), '</td></tr>
-<tr><th>Zero/BLQ excluded from geometric mean</th><td>', vs$blq_excluded_n %||% 0, ' observation(s)</td></tr>
+<tr><th>Figure size</th><td>', esc(vs$figure_width_in %||% 7), ' &times; ',
+  esc(vs$figure_height_in %||% 5), ' in @ ', esc(vs$dpi %||% 300), ' DPI</td></tr>
+<tr><th>Export format</th><td>', esc(toupper(vs$export_format %||% "png")), '</td></tr>
+<tr><th>Zero/BLQ excluded from geometric mean</th><td>', esc(vs$blq_excluded_n %||% 0), ' observation(s)</td></tr>
 </table>
 
 <h2>4. Software Environment</h2>
 <table>
-<tr><th>NCA Assistant</th><td>v', ver, '</td></tr>
-<tr><th>R</th><td>', r_ver, '</td></tr>
-<tr><th>ggplot2</th><td>', pkg_ver("ggplot2"), '</td></tr>
-<tr><th>dplyr</th><td>', pkg_ver("dplyr"), '</td></tr>
-<tr><th>Operating system</th><td>', sessionInfo()$running, '</td></tr>
+<tr><th>NCA Assistant</th><td>v', esc(ver), '</td></tr>
+<tr><th>R</th><td>', esc(r_ver), '</td></tr>
+<tr><th>ggplot2</th><td>', esc(pkg_ver("ggplot2")), '</td></tr>
+<tr><th>dplyr</th><td>', esc(pkg_ver("dplyr")), '</td></tr>
+<tr><th>Operating system</th><td>', esc(sessionInfo()$running), '</td></tr>
 </table>
 
 <h2>5. How to Reproduce</h2>
@@ -910,9 +933,9 @@ NCA Assistant app. The SHA-256 hash verifies the data file is unchanged.</div>
 <li>Compare the generated figure with the one in this package.</li>
 </ol></div>
 
-<div class="footer">Generated by NCA Assistant v', ver, ' on ',
+<div class="footer">Generated by NCA Assistant v', esc(ver), ' on ',
   format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"), '<br>
-Part of the Figure Record &mdash; keep these files together.</div>
+Part of the Figure Record - keep these files together.</div>
 </body></html>')
 }
 
@@ -941,10 +964,19 @@ create_viz_record <- function(output_path, plot_obj, viz_settings, col_map,
   # Removed however the function ends, also after an error part-way
   on.exit(unlink(rec_dir, recursive = TRUE), add = TRUE)
 
-  fmt <- viz_settings$export_format %||% "png"
-  w   <- viz_settings$figure_width_in  %||% 7
-  h   <- viz_settings$figure_height_in %||% 5
-  dpi <- viz_settings$dpi %||% 300
+  fmt_raw <- tolower(trimws(as.character(viz_settings$export_format %||% "png")[1]))
+  fmt <- if (fmt_raw %in% c("png", "pdf", "svg")) fmt_raw else
+    stop("Unsupported figure export format: ", fmt_raw, call. = FALSE)
+  w_raw <- suppressWarnings(as.numeric(viz_settings$figure_width_in %||% 7)[1])
+  h_raw <- suppressWarnings(as.numeric(viz_settings$figure_height_in %||% 5)[1])
+  dpi_raw <- suppressWarnings(as.numeric(viz_settings$dpi %||% 300)[1])
+  w   <- if (is.na(w_raw)) 7 else min(20, max(2, w_raw))
+  h   <- if (is.na(h_raw)) 5 else min(20, max(2, h_raw))
+  dpi <- as.integer(if (is.na(dpi_raw)) 300L else min(600, max(72, round(dpi_raw))))
+  viz_settings$export_format    <- fmt
+  viz_settings$figure_width_in  <- w
+  viz_settings$figure_height_in <- h
+  viz_settings$dpi              <- dpi
 
   # 1. Figure file
   tryCatch({
@@ -1055,7 +1087,7 @@ create_viz_record <- function(output_path, plot_obj, viz_settings, col_map,
 .nca_script_prefix <- function() r"---(
 for (pkg in c("NonCompart", "jsonlite", "digest", "readxl")) {
   if (!requireNamespace(pkg, quietly = TRUE))
-    install.packages(pkg, repos = "https://cloud.r-project.org")
+    stop("Required package '", pkg, "' is not installed.", call. = FALSE)
 }
 library(NonCompart)
 
@@ -1083,8 +1115,12 @@ ds  <- prepare_pk_dataset(inp$raw, rec$column_mapping,
                                exclusions = rec$exclusions))
 
 # 3. NCA with the recorded settings and half-life overrides
-result <- run_nca(ds$data, ds$col_map, record_nca_settings(rec, ds$data, ds$col_map),
+nca_st <- record_nca_settings(rec, ds$data, ds$col_map)
+result <- run_nca(ds$data, ds$col_map, nca_st,
                   lz_overrides = rec$lz_overrides)
+if (isTRUE(rec$dose_normalised) && !is.null(result)) {
+  result <- add_dose_normalized(as.data.frame(result), nca_st$dose)
+}
 write.csv(result, "reproduced_results.csv", row.names = FALSE)
 cat("Profiles analysed:", nrow(result), "\n")
 )---"
@@ -1109,6 +1145,11 @@ generate_be_script <- function() {
   paste0(.script_header("Bioequivalence Reproducibility Script",
                         "Re-runs the NCA and the bioequivalence analysis and compares both with the app's results.",
                         "reproduce_analysis.R"), .nca_script_prefix(), r"---(
+for (pkg in c("nlme", "PowerTOST")) {
+  if (!requireNamespace(pkg, quietly = TRUE))
+    stop("Required package '", pkg, "' is not installed.", call. = FALSE)
+}
+
 # 4. Compare the NCA with the app's results shipped in this record
 nca_verdict <- compare_with_reference(result, "app_results_reference.csv", integrity = integrity)
 
@@ -1158,7 +1199,7 @@ generate_single_nca_script <- function() {
                         "reproduce_analysis.R"), r"---(
 for (pkg in c("NonCompart", "jsonlite", "digest", "readxl")) {
   if (!requireNamespace(pkg, quietly = TRUE))
-    install.packages(pkg, repos = "https://cloud.r-project.org")
+    stop("Required package '", pkg, "' is not installed.", call. = FALSE)
 }
 library(NonCompart)
 
@@ -1189,11 +1230,20 @@ if (identical(rec$data_source, "uploaded_file")) {
   is_blq <- if (BLQ_FLAG_COLUMN %in% names(ds$data)) ds$data[[BLQ_FLAG_COLUMN]][rows] else NULL
 } else {
   manual <- read.csv(rec$input_file)
-  time <- manual$Time; conc <- manual$Concentration; is_blq <- NULL
+  time <- manual$Time
+  conc <- manual$Concentration
+  is_blq <- if ("Is_BLQ" %in% names(manual)) as.logical(manual$Is_BLQ) else NULL
 }
+time <- suppressWarnings(as.numeric(as.character(time)))
+conc <- suppressWarnings(as.numeric(as.character(conc)))
+ord <- order(time)
+time <- time[ord]
+conc <- conc[ord]
+if (!is.null(is_blq)) is_blq <- is_blq[ord]
 cat("Profile:", rec$subject, "-", length(time), "time points\n")
 
-settings <- list(admin_route = rec$admin_route, dose = rec$dose, infusion_duration = rec$infusion_dur,
+settings <- list(admin_route = rec$admin_route, analyte_role = if (is.null(rec$analyte_role)) "parent" else rec$analyte_role,
+                 dose = rec$dose, infusion_duration = rec$infusion_dur,
                  is_steady_state = isTRUE(rec$steady_state), tau = rec$tau, ctau_window = rec$ctau_window, dose_unit = rec$dose_unit,
                  time_unit = rec$time_unit, conc_unit = rec$conc_unit,
                  trap_method = rec$trap_method, mw = rec$mw,
@@ -1213,8 +1263,8 @@ compare_with_reference(result, "app_results_reference.csv", integrity = integrit
 #'
 #' Executed at export time so the user learns before download whether the
 #' record reproduces. The script runs in a separate R process, in the record
-#' folder, exactly as a recipient would run it; its output is written to
-#' reproduction_check.txt and its own output files are removed again.
+#' folder, without changing the parent R process's working directory; its output
+#' is written to reproduction_check.txt and its own output files are removed again.
 #'
 #' @return verdict: "MATCH", "CLOSE", "DIFFERENT", "NOT COMPARED",
 #'   "FIGURE CREATED" or "FAILED"
@@ -1222,8 +1272,13 @@ run_reproduction_check <- function(rec_dir, script, outputs = "reproduced_result
                                    figure = NULL) {
   rscript <- file.path(R.home("bin"), "Rscript")
   out <- tryCatch({
-    owd <- setwd(rec_dir); on.exit(setwd(owd), add = TRUE)
-    suppressWarnings(system2(rscript, script, stdout = TRUE, stderr = TRUE, timeout = 300))
+    rec_abs <- normalizePath(rec_dir, winslash = "/", mustWork = TRUE)
+    suppressWarnings(system2(
+      rscript,
+      c("-e", shQuote("a <- commandArgs(TRUE); setwd(a[1]); source(a[2])"),
+        shQuote(rec_abs), shQuote(script)),
+      stdout = TRUE, stderr = TRUE, timeout = 300
+    ))
   }, error = function(e) paste("Could not run the script:", conditionMessage(e)))
   verdict <- if (!is.null(figure)) {
     if (file.exists(file.path(rec_dir, figure))) "FIGURE CREATED" else "FAILED"
@@ -1353,198 +1408,51 @@ add_cdisc_code_sheet <- function(wb, params, admin_route, is_ss, sheet = "CDISC_
   writeLines(jsonlite::toJSON(x, pretty = TRUE, auto_unbox = TRUE, digits = NA, null = "null"), path)
 }
 
-#' Generate a standalone R script that reproduces a Visualize-tab figure
+#' Generate a standalone static R script that reproduces a Visualize-tab figure
 #'
 #' Rebuilds the concentration-time figure with ggplot2 from the original data
 #' file, processed by the shipped copy of the app's pipeline (nca_pipeline.R)
-#' with the recorded reading and BLQ settings, then saves it at the recorded
-#' dimensions/resolution. Faithful to the core plot (geometry, grouping, scale,
-#' dose-normalization, summary statistic); cosmetic theming is approximated.
+#' with all settings read at runtime from figure_settings.json (no user strings
+#' or column names are interpolated into R code).
 #'
-#' @param viz_settings The shared$viz_settings list
-#' @param col_map Column mapping list
-#' @return Character string containing the complete R script
-generate_viz_script <- function(viz_settings, col_map) {
-
-  vs <- viz_settings
-  plot_type  <- vs$plot_type        %||% "spaghetti"
-  eff_plot   <- if (identical(plot_type, "both")) (vs$export_which %||% "spaghetti") else plot_type
-  y_scale    <- vs$y_scale          %||% "linear"
-  color_by   <- vs$color_by         %||% "subject"
-  summary_st <- vs$summary_statistic %||% "geomean"
-  do_norm    <- isTRUE(vs$dose_normalized)
-  width_in   <- vs$figure_width_in  %||% 7
-  height_in  <- vs$figure_height_in %||% 5
-  dpi        <- vs$dpi              %||% 300
-  fmt        <- vs$export_format    %||% "png"
-  theme_name <- vs$theme            %||% "bw"
-  base_sz    <- max(8L, min(18L, as.integer(vs$base_size %||% 11L)))
-  x_lab      <- if (nzchar(vs$x_label %||% "")) vs$x_label else "Time"
-  y_custom   <- vs$y_label          %||% ""
-  title_txt  <- vs$plot_title       %||% ""
-  x_tick_val <- suppressWarnings(as.numeric(vs$x_tick %||% NA))
-  show_pts_spag <- if (is.null(vs$show_points_spaghetti)) TRUE else isTRUE(vs$show_points_spaghetti)
-  show_pts_summ <- isTRUE(vs$show_points_summary)
-
-  has_treat <- !is.null(col_map$treatment)
-  has_dose  <- !is.null(col_map$dose)
-
-  # Map the colour-by choice to its source column (NULL when 'none')
-  color_col <- switch(color_by,
-    "subject"   = col_map$subject,
-    "treatment" = col_map$treatment %||% col_map$subject,
-    "period"    = col_map$period    %||% col_map$subject,
-    "sequence"  = col_map$sequence  %||% col_map$subject,
-    "none"      = NULL,
-    col_map$subject)
-
-  y_default <- if (do_norm && has_dose) "Dose-normalised concentration (C/Dose)" else "Concentration"
-  y_lab <- if (nzchar(y_custom)) y_custom else y_default
-
-  norm_section <- if (do_norm && has_dose) {
-    paste0(
-'# Dose-normalize concentration (C / Dose); non-positive doses become NA
-dose_vals <- suppressWarnings(as.numeric(d[[', deparse(col_map$dose), ']]))
-dose_vals[is.na(dose_vals) | dose_vals <= 0] <- NA
-d$.conc <- d$.conc / dose_vals
-y_label <- ', deparse(y_lab), '
-')
-  } else {
-    paste0('\ny_label <- ', deparse(y_lab), '\n')
-  }
-
-  labs_call <- paste0('ggplot2::labs(x = ', deparse(x_lab), ', y = y_label',
-                      if (nzchar(title_txt)) paste0(', title = ', deparse(title_txt)) else '', ')')
-
-  plot_section <- if (eff_plot == "summary") {
-    grp <- if (has_treat) paste0('c(".time", ', deparse(col_map$treatment), ')') else 'c(".time")'
-    stat_code <- if (summary_st == "geomean") {
-'# Geometric mean multiplied/divided by the geometric SD (positive concentrations
-# only). A time point where more than half of the values are <= 0 is not
-# plotted, as in the app
-summ <- d[!is.na(d$.conc) & !d$.excl, ]
-summ$.pos <- summ$.conc > 0
-summ <- summ |>
-  dplyr::group_by(dplyr::across(dplyr::all_of(grp_cols))) |>
-  dplyr::filter(sum(.pos) >= dplyr::n() / 2, .pos) |>
-  dplyr::summarise(
-    .gm  = exp(mean(log(.conc))),
-    .gcv = sqrt(exp(stats::var(log(.conc))) - 1) * 100,
-    .y   = exp(mean(log(.conc))),
-    .lo  = exp(mean(log(.conc)) - stats::sd(log(.conc))),
-    .hi  = exp(mean(log(.conc)) + stats::sd(log(.conc))),
-    .groups = "drop")
-'
-    } else {
-'# Arithmetic mean +/- SD
-summ <- d[!is.na(d$.conc) & !d$.excl, ] |>
-  dplyr::group_by(dplyr::across(dplyr::all_of(grp_cols))) |>
-  dplyr::summarise(
-    .y  = mean(.conc),
-    .lo = mean(.conc) - stats::sd(.conc),
-    .hi = mean(.conc) + stats::sd(.conc),
-    .groups = "drop")
-'
-    }
-    ind_pts <- if (show_pts_summ) {
-      pos_expr <- if (identical(y_scale, "log") || summary_st == "geomean") " & d$.conc > 0" else ""
-      if (has_treat) {
-        paste0('  ggplot2::geom_point(data = d[!d$.excl & !is.na(d$.conc)', pos_expr, ', ], ',
-               'ggplot2::aes(x = .time, y = .conc, colour = factor(.data[[', deparse(col_map$treatment), ']])), ',
-               'alpha = 0.18, size = 0.9, inherit.aes = FALSE) +\n')
-      } else {
-        paste0('  ggplot2::geom_point(data = d[!d$.excl & !is.na(d$.conc)', pos_expr, ', ], ',
-               'ggplot2::aes(x = .time, y = .conc), alpha = 0.18, size = 0.9, inherit.aes = FALSE) +\n')
-      }
-    } else ""
-    paste0(
-'grp_cols <- ', grp, '
-', stat_code,
-      if (identical(y_scale, "log")) 'summ$.lo[!is.na(summ$.lo) & summ$.lo <= 0] <- summ$.y[!is.na(summ$.lo) & summ$.lo <= 0]\n' else '',
-'p <- ggplot2::ggplot(summ, ggplot2::aes(x = .time, y = .y',
-      if (has_treat) paste0(', colour = factor(.data[[', deparse(col_map$treatment), ']]), ',
-                            'group = factor(.data[[', deparse(col_map$treatment), ']])') else "",
-      ')) +
-', ind_pts,
-'  ggplot2::geom_errorbar(ggplot2::aes(ymin = .lo, ymax = .hi), width = 0.4) +
-  ggplot2::geom_line() +
-  ggplot2::geom_point() +
-  ', labs_call,
-      if (has_treat) paste0(' +\n  ggplot2::labs(colour = "Treatment")') else '', '\n',
-      if (!is.null(partial_auc_spec(vs$shade_partial_aucs))) paste0('
-# Shaded partial AUC intervals (an end at t is drawn to the last time shown)
-iv <- partial_auc_shading(rec$visualization$shade_partial_aucs, max(summ$.time, na.rm = TRUE),
-                          c(summ$.lo, summ$.hi, summ$.y), log = ', identical(y_scale, "log"), ')
-p$layers <- c(ggplot2::annotate("rect", xmin = iv$xmin, xmax = iv$xmax, ymin = iv$ymin, ymax = iv$ymax,
-                                fill = "grey50", alpha = 0.15), p$layers)
-') else "")
-  } else if (!is.null(color_col)) {
-    paste0(
-'p <- ggplot2::ggplot(d, ggplot2::aes(x = .time, y = .conc,
-       group = profile_group(d, ds$col_map), colour = factor(.data[[', deparse(color_col), ']]))) +
-  ggplot2::geom_line(alpha = 0.7) +
-', if (show_pts_spag) '  ggplot2::geom_point(size = 1) +\n' else '',
-'  ', labs_call, ' +
-  ggplot2::labs(colour = ', deparse(color_by), ')
-')
-  } else {
-    paste0(
-'p <- ggplot2::ggplot(d, ggplot2::aes(x = .time, y = .conc,
-       group = profile_group(d, ds$col_map))) +
-  ggplot2::geom_line(colour = "#2C3E50", alpha = 0.45) +
-', if (show_pts_spag) '  ggplot2::geom_point(colour = "#2C3E50", alpha = 0.7, size = 1) +\n' else '',
-'  ', labs_call, '
-')
-  }
-
-  scale_section <- paste0(
-    if (y_scale == "log") '\np <- p + ggplot2::scale_y_log10()  # semi-log; non-positive values dropped\n' else "",
-    if (!is.na(x_tick_val) && x_tick_val > 0) paste0(
-      'max_t <- max(', if (eff_plot == "summary") 'summ$.time' else 'd$.time', ', na.rm = TRUE)\n',
-      'p <- p + ggplot2::scale_x_continuous(breaks = seq(0, ceiling(max_t / ', x_tick_val, ') * ', x_tick_val, ', by = ', x_tick_val, '))\n'
-    ) else ""
-  )
-
-  theme_fn <- switch(theme_name,
-    "classic" = "ggplot2::theme_classic",
-    "minimal" = "ggplot2::theme_minimal",
-    "ggplot2::theme_bw")
-
-  paste0(
-'# ============================================================================
-# Figure Reproducibility Script
-# ============================================================================
-# Generated by NCA Assistant
-# Date: ', format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"), '
-#
-# This script reproduces the concentration-time figure created in the
-# Visualize Data tab, from the original data file, using the recorded settings.
-#
-# INSTRUCTIONS:
-#   1. Keep this script, nca_pipeline.R, figure_settings.json and the data file
-#      together in one folder (as unzipped)
-#   2. setwd("path/to/your/folder")
-#   3. source("reproduce_figure.R")  -> writes "reproduced_figure.', fmt, '"
-# ============================================================================
-
-
-# --- Step 1: Packages -------------------------------------------------------
-for (pkg in c("ggplot2", "dplyr", "jsonlite", "digest")) {
-  if (!requireNamespace(pkg, quietly = TRUE))
-    install.packages(pkg, repos = "https://cloud.r-project.org")
+#' @param viz_settings Kept for API compatibility; settings are read from JSON
+#' @param col_map Kept for API compatibility; column mapping is read from JSON
+#' @return Character string containing the complete static R script
+generate_viz_script <- function(viz_settings = list(), col_map = list()) {
+  paste0(.script_header("Figure Reproducibility Script",
+                        "Re-builds the concentration-time figure from figure_settings.json and the original data file.",
+                        "reproduce_figure.R"), r"---(
+`%||%` <- function(x, y) {
+  if (!is.null(x) && length(x) > 0 && !is.na(x[1])) x else y
 }
 
+palette_colours <- function(n, palette_name) {
+  base_cols <- switch(as.character(palette_name %||% "default"),
+    "okabe" = c("#E69F00", "#56B4E9", "#009E73", "#F0E442",
+                "#0072B2", "#D55E00", "#CC79A7", "#000000"),
+    "gray"  = return(grDevices::gray.colors(max(n, 2L), start = 0.15, end = 0.70)),
+    c("#2C3E50", "#E74C3C", "#3498DB", "#18BC9C",
+      "#F39C12", "#8E44AD", "#1ABC9C", "#E67E22")
+  )
+  if (n <= length(base_cols)) base_cols[seq_len(n)] else grDevices::colorRampPalette(base_cols)(n)
+}
 
-# --- Step 2: Read and process the data with the app\'s own pipeline ---------
+# --- Step 1: Packages -------------------------------------------------------
+for (pkg in c("ggplot2", "dplyr", "jsonlite", "digest", "readxl")) {
+  if (!requireNamespace(pkg, quietly = TRUE))
+    stop("Required package '", pkg, "' is not installed.", call. = FALSE)
+}
+
+# --- Step 2: Read and process the data with the app's own pipeline ----------
 rec <- jsonlite::fromJSON("figure_settings.json", simplifyDataFrame = FALSE)
 cat("Pipeline code:", if (identical(digest::digest(file = "nca_pipeline.R", algo = "sha256"),
-                                    rec$pipeline_sha256)) "MATCH" else "MISMATCH", "\\n")
+                                    rec$pipeline_sha256)) "MATCH" else "MISMATCH", "\n")
 source("nca_pipeline.R")
 verify_file_hash(rec$input_file, rec$data_sha256, "Data file")
 verify_versions(rec)
 if (identical(rec$door, "adnca")) {
   cat("ADNCA import code:", if (identical(digest::digest(file = "adnca_import.R", algo = "sha256"),
-                                        rec$adnca_import_sha256)) "MATCH" else "MISMATCH", "\\n")
+                                        rec$adnca_import_sha256)) "MATCH" else "MISMATCH", "\n")
   source("adnca_import.R")
 }
 inp <- read_record_input(rec)
@@ -1552,39 +1460,186 @@ ds  <- prepare_pk_dataset(inp$raw, rec$column_mapping,
                           list(lloq = rec$lloq, blq_rule = rec$blq_rule, read_args = inp$read_args,
                                exclusions = rec$exclusions))
 
+vs <- rec$visualization %||% list()
+cm <- ds$col_map
+fmt_raw <- tolower(trimws(as.character(vs$export_format %||% "png")[1]))
+fmt <- if (fmt_raw %in% c("png", "pdf", "svg")) fmt_raw else
+  stop("Unsupported figure export format: ", fmt_raw, call. = FALSE)
+if (identical(fmt, "svg") && !requireNamespace("svglite", quietly = TRUE))
+  stop("Required package 'svglite' is not installed.", call. = FALSE)
+
+plot_type     <- as.character(vs$plot_type %||% "spaghetti")[1]
+eff_plot      <- if (identical(plot_type, "both")) as.character(vs$export_which %||% "spaghetti")[1] else plot_type
+if (!eff_plot %in% c("spaghetti", "summary")) eff_plot <- "spaghetti"
+y_scale       <- if (identical(vs$y_scale, "log")) "log" else "linear"
+color_by      <- as.character(vs$color_by %||% "subject")[1]
+summary_st    <- if (identical(vs$summary_statistic, "arithmean")) "arithmean" else "geomean"
+do_norm       <- isTRUE(vs$dose_normalized)
+palette_name  <- as.character(vs$colour_palette %||% "default")[1]
+theme_name    <- as.character(vs$theme %||% "bw")[1]
+base_sz_raw   <- suppressWarnings(as.integer(vs$base_size %||% 11L)[1])
+base_sz       <- if (is.na(base_sz_raw)) 11L else max(8L, min(18L, base_sz_raw))
+w_raw         <- suppressWarnings(as.numeric(vs$figure_width_in %||% 7)[1])
+h_raw         <- suppressWarnings(as.numeric(vs$figure_height_in %||% 5)[1])
+dpi_raw       <- suppressWarnings(as.numeric(vs$dpi %||% 300)[1])
+width_in      <- if (is.na(w_raw)) 7 else min(20, max(2, w_raw))
+height_in     <- if (is.na(h_raw)) 5 else min(20, max(2, h_raw))
+dpi           <- as.integer(if (is.na(dpi_raw)) 300L else min(600, max(72, round(dpi_raw))))
+x_lab         <- if (nzchar(as.character(vs$x_label %||% "")[1])) as.character(vs$x_label)[1] else "Time"
+y_custom      <- as.character(vs$y_label %||% "")[1]
+title_txt     <- as.character(vs$plot_title %||% "")[1]
+x_tick_val    <- suppressWarnings(as.numeric(vs$x_tick %||% NA)[1])
+show_pts_spag <- if (is.null(vs$show_points_spaghetti)) TRUE else isTRUE(vs$show_points_spaghetti)
+show_pts_summ <- isTRUE(vs$show_points_summary)
+
+has_treat <- !is.null(cm$treatment) && cm$treatment %in% names(ds$data)
+has_dose  <- !is.null(cm$dose)      && cm$dose      %in% names(ds$data)
 
 # --- Step 3: Assemble plotting frame ----------------------------------------
 d <- ds$data
-d$.time <- suppressWarnings(as.numeric(d[[', deparse(col_map$time), ']]))
-d$.conc <- suppressWarnings(as.numeric(d[[', deparse(col_map$conc), ']]))
-', norm_section, '
-d <- d[!is.na(d$.time), ]
+d$.time <- suppressWarnings(as.numeric(d[[cm$time]]))
+d$.conc <- suppressWarnings(as.numeric(d[[cm$conc]]))
+if (do_norm && has_dose) {
+  dose_vals <- suppressWarnings(as.numeric(d[[cm$dose]]))
+  dose_vals[is.na(dose_vals) | dose_vals <= 0] <- NA_real_
+  d$.conc <- d$.conc / dose_vals
+  y_default <- "Dose-normalised concentration (C/Dose)"
+} else {
+  y_default <- "Concentration"
+}
+y_label <- if (nzchar(y_custom)) y_custom else y_default
+d <- d[!is.na(d$.time), , drop = FALSE]
 # Profiles excluded by the analyst stay in the individual profiles, not in the means
 d$.excl <- profile_key(d, ds$col_map)$key %in% ds$excluded$profiles
 
-
 # --- Step 4: Build the figure -----------------------------------------------
-# Plot type: ', eff_plot, ' | Y-axis: ', y_scale, '
-', plot_section, scale_section, '
-p <- p + ', theme_fn, '(base_size = ', base_sz, ')
+if (identical(eff_plot, "summary")) {
+  grp_cols <- if (has_treat) c(".time", cm$treatment) else c(".time")
+  if (identical(summary_st, "geomean")) {
+    # Geometric mean multiplied/divided by geometric SD (positive concentrations
+    # only). A time point where more than half of the values are <= 0 is not plotted.
+    summ <- d[!is.na(d$.conc) & !d$.excl, , drop = FALSE]
+    summ$.pos <- summ$.conc > 0
+    summ <- summ |>
+      dplyr::group_by(dplyr::across(dplyr::all_of(grp_cols))) |>
+      dplyr::filter(sum(.pos) >= dplyr::n() / 2, .pos) |>
+      dplyr::summarise(
+        .gm  = exp(mean(log(.conc))),
+        .gcv = sqrt(exp(stats::var(log(.conc))) - 1) * 100,
+        .y   = exp(mean(log(.conc))),
+        .lo  = exp(mean(log(.conc)) - stats::sd(log(.conc))),
+        .hi  = exp(mean(log(.conc)) + stats::sd(log(.conc))),
+        .groups = "drop")
+  } else {
+    summ <- d[!is.na(d$.conc) & !d$.excl, , drop = FALSE] |>
+      dplyr::group_by(dplyr::across(dplyr::all_of(grp_cols))) |>
+      dplyr::summarise(
+        .y  = mean(.conc),
+        .lo = mean(.conc) - stats::sd(.conc),
+        .hi = mean(.conc) + stats::sd(.conc),
+        .groups = "drop")
+  }
+  if (identical(y_scale, "log")) {
+    low <- !is.na(summ$.lo) & summ$.lo <= 0
+    summ$.lo[low] <- summ$.y[low]
+  }
+  if (has_treat) {
+    trt_col <- cm$treatment
+    summ[[trt_col]] <- factor(summ[[trt_col]])
+    cols <- palette_colours(nlevels(summ[[trt_col]]), palette_name)
+    p <- ggplot2::ggplot(summ, ggplot2::aes(x = .time, y = .y,
+                                            colour = .data[[trt_col]],
+                                            group  = .data[[trt_col]]))
+    if (show_pts_summ) {
+      keep_ind <- !d$.excl & !is.na(d$.conc) &
+        (if (identical(y_scale, "log") || identical(summary_st, "geomean")) d$.conc > 0 else TRUE)
+      d_pos <- d[keep_ind, , drop = FALSE]
+      d_pos[[trt_col]] <- factor(d_pos[[trt_col]], levels = levels(summ[[trt_col]]))
+      p <- p + ggplot2::geom_point(data = d_pos,
+                                   ggplot2::aes(x = .time, y = .conc, colour = .data[[trt_col]]),
+                                   alpha = 0.18, size = 0.9, inherit.aes = FALSE)
+    }
+    p <- p +
+      ggplot2::geom_errorbar(ggplot2::aes(ymin = .lo, ymax = .hi), width = 0.40, linewidth = 0.95, alpha = 0.90) +
+      ggplot2::geom_line(linewidth = 1.0) +
+      ggplot2::geom_point(shape = 21, size = 2.0, stroke = 1.1, fill = "white") +
+      ggplot2::scale_color_manual(values = cols, name = "Treatment")
+  } else {
+    col1 <- palette_colours(1L, palette_name)[1]
+    p <- ggplot2::ggplot(summ, ggplot2::aes(x = .time, y = .y))
+    if (show_pts_summ) {
+      keep_ind <- !d$.excl & !is.na(d$.conc) &
+        (if (identical(y_scale, "log") || identical(summary_st, "geomean")) d$.conc > 0 else TRUE)
+      p <- p + ggplot2::geom_point(data = d[keep_ind, , drop = FALSE],
+                                   ggplot2::aes(x = .time, y = .conc),
+                                   colour = col1, alpha = 0.18, size = 0.9, inherit.aes = FALSE)
+    }
+    p <- p +
+      ggplot2::geom_errorbar(ggplot2::aes(ymin = .lo, ymax = .hi), colour = col1, width = 0.40, linewidth = 0.95, alpha = 0.90) +
+      ggplot2::geom_line(colour = col1, linewidth = 1.0) +
+      ggplot2::geom_point(shape = 21, size = 2.0, stroke = 1.1, colour = col1, fill = "white")
+  }
+  if (!is.null(partial_auc_spec(rec$visualization$shade_partial_aucs))) {
+    iv <- partial_auc_shading(rec$visualization$shade_partial_aucs, max(summ$.time, na.rm = TRUE),
+                              c(summ$.lo, summ$.hi, summ$.y), log = identical(y_scale, "log"))
+    if (!is.null(iv)) {
+      p$layers <- c(ggplot2::annotate("rect", xmin = iv$xmin, xmax = iv$xmax, ymin = iv$ymin, ymax = iv$ymax,
+                                      fill = "grey50", alpha = 0.15), p$layers)
+    }
+  }
+  max_t_plot <- max(summ$.time, na.rm = TRUE)
+} else {
+  color_col <- switch(color_by,
+    "subject"   = cm$subject,
+    "treatment" = cm$treatment %||% cm$subject,
+    "period"    = cm$period    %||% cm$subject,
+    "sequence"  = cm$sequence  %||% cm$subject,
+    "none"      = NULL,
+    cm$subject)
+  if (!is.null(color_col) && color_col %in% names(d)) {
+    d$.col_grp <- factor(d[[color_col]])
+    cols <- palette_colours(nlevels(d$.col_grp), palette_name)
+    legend_nm <- switch(color_by,
+      "subject" = "Subject", "treatment" = "Treatment",
+      "period" = "Period", "sequence" = "Sequence", color_by)
+    p <- ggplot2::ggplot(d, ggplot2::aes(x = .time, y = .conc,
+           group = profile_group(d, ds$col_map), colour = .col_grp)) +
+      ggplot2::geom_line(alpha = 0.65, linewidth = 0.55) +
+      ggplot2::scale_color_manual(values = cols, name = legend_nm)
+    if (show_pts_spag) p <- p + ggplot2::geom_point(alpha = 0.80, size = 1.6)
+  } else {
+    p <- ggplot2::ggplot(d, ggplot2::aes(x = .time, y = .conc,
+           group = profile_group(d, ds$col_map))) +
+      ggplot2::geom_line(colour = "#2C3E50", alpha = 0.45, linewidth = 0.55)
+    if (show_pts_spag) p <- p + ggplot2::geom_point(colour = "#2C3E50", alpha = 0.70, size = 1.6)
+  }
+  max_t_plot <- max(d$.time, na.rm = TRUE)
+}
 
+p <- p + ggplot2::labs(x = x_lab, y = y_label,
+                       title = if (nzchar(title_txt)) title_txt else NULL)
+if (identical(y_scale, "log")) p <- p + ggplot2::scale_y_log10()
+if (!is.na(x_tick_val) && x_tick_val > 0 && is.finite(max_t_plot)) {
+  p <- p + ggplot2::scale_x_continuous(breaks = seq(0, ceiling(max_t_plot / x_tick_val) * x_tick_val, by = x_tick_val))
+}
+p <- switch(theme_name,
+  "classic" = p + ggplot2::theme_classic(base_size = base_sz),
+  "minimal" = p + ggplot2::theme_minimal(base_size = base_sz),
+  p + ggplot2::theme_bw(base_size = base_sz)
+)
 
 # --- Step 5: Save -----------------------------------------------------------
-ggplot2::ggsave("reproduced_figure.', fmt, '", plot = p, device = "', fmt, '",
-                width = ', width_in, ', height = ', height_in, ', dpi = ', dpi, ', units = "in")
-cat("Saved reproduced_figure.', fmt, '\\n")
-
-# --- Step 6: Compare with the app figure ------------------------------------
-# A figure is compared visually rather than numerically: open
-# "reproduced_figure.', fmt, '" next to "figure.', fmt, '" (shipped in this record)
-# and confirm they match. The data file SHA-256 in data_integrity.txt confirms
-# the underlying data is identical.
-if (file.exists("figure.', fmt, '")) {
-  cat("Compare reproduced_figure.', fmt, ' with figure.', fmt, ' (bundled) - they should match.\\n")
+out_fig <- paste0("reproduced_figure.", fmt)
+ref_fig <- paste0("figure.", fmt)
+ggplot2::ggsave(out_fig, plot = p, device = fmt,
+                width = width_in, height = height_in, dpi = dpi, units = "in")
+cat("Saved ", out_fig, "\n", sep = "")
+if (file.exists(ref_fig)) {
+  cat("Compare ", out_fig, " with ", ref_fig, " (bundled) - they should match.\n", sep = "")
 } else {
-  cat("Bundled figure.', fmt, ' not found alongside the script; compare against the record copy.\\n")
+  cat("Bundled ", ref_fig, " not found alongside the script; compare against the record copy.\n", sep = "")
 }
-')
+)---")
 }
 
 

@@ -283,7 +283,7 @@ help_partial_auc <- info_btn("help_partial_auc", "What is a partial AUC?",
   can be compared in bioequivalence when your protocol asks for the peak inside a window.
   Tmax within an interval is not offered there, because a window holds only a few
   sampling times, so a confidence interval on it would not mean much. Tmax over the whole
-  profile can be compared, with the warning that it needs a non-parametric analysis.")
+  profile is summarised non-parametrically (median, range, Hodges-Lehmann difference and Wilcoxon test) when selected.")
 
 help_dose_norm <- info_btn("help_dose_norm", "What is dose normalization?",
   "Dose normalization divides PK parameters (like Cmax and AUC) by the dose.
@@ -319,8 +319,8 @@ help_what_is_be <- info_btn("help_what_is_be", "What is bioequivalence?",
   FDA RSABE) can be used instead of fixed limits.")
 
 help_log_transform <- info_btn("help_log_transform", "Why log-transform?",
-  "PK parameters like Cmax and AUC follow a <b>log-normal distribution</b> — 
-  they're skewed to the right (a few high values pull the average up).
+  "PK parameters like Cmax and AUC follow a <b>log-normal distribution</b>: 
+  they are skewed to the right (a few high values pull the average up).
   <br><br>
   Log-transformation makes the data approximately normal, which is required 
   for the ANOVA to work correctly. The results are then back-transformed to 
@@ -329,7 +329,7 @@ help_log_transform <- info_btn("help_log_transform", "Why log-transform?",
   This is the <b>standard method</b> recommended by all regulatory agencies. 
   Keep this checked unless you have a specific reason not to.
   <br><br>
-  <em>Tmax is the exception — it's not log-transformed because it's ordinal.</em>")
+  <em>Tmax is the exception: it is discrete and skewed rather than log-normal, so it is summarised as median (range) and compared non-parametrically rather than log-transformed.</em>")
 
 help_ci_level <- info_btn("help_ci_level", "Why 90% and not 95%?",
   "Bioequivalence uses a <b>90% confidence interval</b>, not the usual 95%.

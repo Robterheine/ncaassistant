@@ -95,7 +95,8 @@ estimate_lambda_z <- function(time, conc, r2adj_threshold = 0.7,
 #'   BLQ rule left out; label = label for the checkbox group)
 lz_candidate_points <- function(time, conc, is_blq = NULL, route = "extravascular") {
   imputed <- if (is.null(is_blq)) rep(FALSE, length(conc)) else is_blq %in% TRUE
-  cmax_t <- time[which.max(conc)]
+  ok_c <- !is.na(conc) & !is.na(time)
+  cmax_t <- if (any(ok_c)) max(time[ok_c & conc == max(conc[ok_c])]) else Inf
   after <- if (identical(route, "iv_bolus")) time >= cmax_t & time > 0 else time > cmax_t
   pos <- (!is.na(conc) & conc > 0 & after) %in% TRUE
   n_blq <- sum(pos & imputed)
@@ -105,43 +106,10 @@ lz_candidate_points <- function(time, conc, is_blq = NULL, route = "extravascula
                 " set by the BLQ rule left out):"))
 }
 
-#' Add dose-normalized parameters to NCA results
-#' 
-#' @param nca_result Data frame of NCA results (from tblNCA)
-#' @param dose Numeric dose value (or vector per subject)
-#' @return Data frame with additional _DN columns
-add_dose_normalized <- function(nca_result, dose) {
-  # A per-subject dose vector is matched to each profile by subject ID. A
-  # crossover has several profiles per subject, and the result is sorted by
-  # profile key, so dividing by position would use other subjects' doses.
-  if (length(dose) > 1 && !is.null(names(dose))) {
-    subj <- if ("Subject" %in% names(nca_result)) nca_result$Subject else nca_result[[1]]
-    cols <- intersect(c("Subject", "Treatment", "Period"), names(nca_result))
-    key <- if (length(cols) > 1) do.call(paste, c(lapply(nca_result[cols], as.character), sep = "||")) else as.character(subj)
-    dose <- as.numeric(if (all(key %in% names(dose))) dose[key] else dose[as.character(subj)])
-  }
-  # Parameters that should be dose-normalized. Partial AUCs and the maximum
-  # concentration within an interval are exposure metrics like the others, so
-  # they are normalised as well; Tmax within an interval is a time.
-  # At steady state the exposure metrics are AUCtau, Cavg, Cmin and Ctau.
-  dn_params <- c("CMAX", "AUCLST", "AUCIFO", "AUCIFP",
-                  "AUMCLST", "AUMCIFO", "AUMCIFP", "AUCTAU", "CAVG", "CMIN_SS", "CTAU_SS",
-                  grep("^(AUC|CMAX)_", partial_auc_cols(names(nca_result)), value = TRUE))
-  
-  for (p in dn_params) {
-    if (p %in% names(nca_result)) {
-      new_name <- paste0(p, "_DN")
-      nca_result[[new_name]] <- as.numeric(nca_result[[p]]) / dose
-    }
-  }
-  
-  nca_result
-}
-
 
 
 # =============================================================================
-# recalculate_lambda_z — shared helper for manual lambda-z override
+# recalculate_lambda_z - shared helper for manual lambda-z override
 # =============================================================================
 # Called by all three Half-Life Review modules (single NCA, batch NCA, BE).
 # Extracts the shared computation from what was previously triplicated code.
@@ -151,13 +119,13 @@ add_dose_normalized <- function(nca_result, dose) {
 # @param selected_idx Integer vector: indices of points the user selected
 #
 # @return Named list with three elements:
-#   $result  — override list (lambda_z, half_life, intercept, r2adj, n_points,
+#   $result  - override list (lambda_z, half_life, intercept, r2adj, n_points,
 #              time_used, message), or NULL on failure
-#   $error   — character error message if validation failed, else NULL
-#   $warning — character warning (2-point case), else NULL
+#   $error   - character error message if validation failed, else NULL
+#   $warning - character warning (2-point case), else NULL
 #
 # The $result list is structurally identical to the override list consumed by
-# lz_state$override and local$lz_override in each module — do not change
+# lz_state$override and local$lz_override in each module - do not change
 # field names without updating all three modules.
 recalculate_lambda_z <- function(time_vals, conc_vals, selected_idx, is_blq = NULL) {
 
@@ -169,7 +137,7 @@ recalculate_lambda_z <- function(time_vals, conc_vals, selected_idx, is_blq = NU
     return(out)
   }
 
-  # Extract selected time/conc — coerce to numeric defensively
+  # Extract selected time/conc - coerce to numeric defensively
   t_sel <- suppressWarnings(as.numeric(time_vals[selected_idx]))
   c_sel <- suppressWarnings(as.numeric(conc_vals[selected_idx]))
 
@@ -197,7 +165,7 @@ recalculate_lambda_z <- function(time_vals, conc_vals, selected_idx, is_blq = NU
     error = function(e) NULL
   )
   if (is.null(fit)) {
-    out$error <- "Regression failed — check that selected points span a range of times."
+    out$error <- "Regression failed - check that selected points span a range of times."
     return(out)
   }
 
@@ -206,9 +174,9 @@ recalculate_lambda_z <- function(time_vals, conc_vals, selected_idx, is_blq = NU
   intercept   <- cf[1]
   n_pts       <- length(t_sel)
 
-  # Guard 3: negative or zero lambda_z means ascending/flat slope
-  if (is.na(lambda_z) || lambda_z <= 0) {
-    out$error <- paste0("The selected points have an ascending or flat slope \u2014 ",
+  # Guard 3: negative, zero, or numerically flat lambda_z means ascending/flat slope
+  if (is.na(lambda_z) || lambda_z <= 1e-12) {
+    out$error <- paste0("The selected points have an ascending or flat slope - ",
                         "they do not represent a terminal elimination phase. ",
                         "Select points from the descending part of the curve.")
     return(out)
@@ -228,7 +196,7 @@ recalculate_lambda_z <- function(time_vals, conc_vals, selected_idx, is_blq = NU
 
   # Warning for 2-point case
   if (n_pts == 2) {
-    out$warning <- paste0("Half-life computed from 2 points (R\u00B2 not available \u2014 ",
+    out$warning <- paste0("Half-life computed from 2 points (R\u00B2 not available - ",
                           "at least 3 points needed for validation).")
   }
   if (!is.null(blq_note)) out$warning <- paste(c(blq_note, out$warning), collapse = " ")

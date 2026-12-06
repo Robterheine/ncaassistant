@@ -70,12 +70,12 @@ starting_password <- function(store, id) {
   # The app asks for the new password itself (the password_reset entry makes it due);
   # shinymanager's own flag stays FALSE, so that it never rewrites the store
   store$pwd_mngt$must_change[j] <- "FALSE"; store$pwd_mngt$have_changed[j] <- "FALSE"
-  store$pwd_mngt$date_change[j] <- as.character(Sys.Date()); store$pwd_mngt$n_wrong_pwd[j] <- 0
+  store$pwd_mngt$date_change[j] <- as.character(gxp_utc_today()); store$pwd_mngt$n_wrong_pwd[j] <- 0
   store
 }
 is_deactivated <- function(store, id) {
   e <- store$credentials$expire[store$credentials$user == id]
-  length(e) == 1 && !is.na(e) && nzchar(e) && as.Date(e) < Sys.Date()
+  length(e) == 1 && !is.na(e) && nzchar(e) && as.Date(e) < gxp_utc_today()
 }
 
 switch(cmd,
@@ -99,58 +99,77 @@ add = {
   # IDs typed at the login page that were never accounts ("unknown user") do not count
   if (id %in% c(tr$user[!tr$role %in% "unknown user"], tr$object[grepl("^user_|^password_", tr$event)]))
     fail("The ID ", id, " has been used before; IDs are never reused.")
+  st_pre <- gxp_store_read()
+  if (id %in% st_pre$credentials$user) fail("The ID ", id, " already exists.")
+  today_utc <- as.character(gxp_utc_today())
+  # Fail closed: log the account creation under the trail lock before updating users.sqlite;
+  # precheck inside BEGIN IMMEDIATE prevents two simultaneous 'add <same_id>' runs from both passing.
+  audit_append("user_added", object = id, details = list(name = name, roles = list(old = NULL, new = roles)),
+               reason = reason, user = acting, role = "system owner",
+               precheck = function(con) {
+                 dup <- DBI::dbGetQuery(
+                   con,
+                   "SELECT count(*) AS n FROM trail WHERE entry LIKE ? AND entry LIKE '%\"event\":\"user_added\"%'",
+                   params = list(paste0('%"object":"', id, '"%'))
+                 )$n
+                 if (length(dup) == 1L && !is.na(dup) && dup > 0L)
+                   stop("The ID ", id, " has been used before; IDs are never reused.", call. = FALSE)
+               })
   gxp_store_update(function(store) {
     if (id %in% store$credentials$user) fail("The ID ", id, " already exists.")
     store$credentials <- rbind(store$credentials, data.frame(
-      user = id, password = "admin", start = as.character(Sys.Date()), expire = NA_character_,
+      user = id, password = "admin", start = today_utc, expire = NA_character_,
       admin = "FALSE", name = name, roles = roles, is_hashed_password = FALSE,
       stringsAsFactors = FALSE)[, names(store$credentials)])
     store$pwd_mngt <- rbind(store$pwd_mngt, data.frame(
-      user = id, must_change = "FALSE", have_changed = "FALSE", date_change = as.character(Sys.Date()),
+      user = id, must_change = "FALSE", have_changed = "FALSE", date_change = today_utc,
       n_wrong_pwd = 0, stringsAsFactors = FALSE)[, names(store$pwd_mngt)])
     store
   })
-  log_admin("user_added", id, list(name = name, roles = list(old = NULL, new = roles)), reason)
   say("Added ", id, " (", name, ", ", roles, ") with the starting password admin.")
   say("The user must sign in now and choose a new password. If admin does not work for them, reset the account.")
 },
 
 role = {
   need(3, 'role <id> <roles> "<reason>"')
-  id <- args[2]; roles <- check_roles(args[3]); reason <- check_reason(args[4]); old <- NA
+  id <- args[2]; roles <- check_roles(args[3]); reason <- check_reason(args[4])
+  st_pre <- gxp_store_read(); i_pre <- user_row(st_pre, id)
+  old <- st_pre$credentials$roles[i_pre]
+  log_admin("role_changed", id, list(roles = list(old = old, new = roles)), reason)
   gxp_store_update(function(store) {
     i <- user_row(store, id)
-    old <<- store$credentials$roles[i]
     store$credentials$roles[i] <- roles
     store
   })
-  log_admin("role_changed", id, list(roles = list(old = old, new = roles)), reason)
   say("Roles of ", id, ": ", old, " -> ", roles, ".")
 },
 
 reset = {
   need(2, 'reset <id> "<reason>"')
   id <- args[2]; reason <- check_reason(args[3])
+  st_pre <- gxp_store_read(); user_row(st_pre, id)
+  if (is_deactivated(st_pre, id)) fail("The account ", id, " is deactivated and stays so.")
+  log_admin("password_reset", id, list(must_change = list(old = NULL, new = TRUE), lock_counter = list(new = 0)), reason)
   gxp_store_update(function(store) {
     user_row(store, id)
     if (is_deactivated(store, id)) fail("The account ", id, " is deactivated and stays so.")
     starting_password(store, id)
   })
-  log_admin("password_reset", id, list(must_change = list(old = NULL, new = TRUE), lock_counter = list(new = 0)), reason)
   say("Reset ", id, " to the starting password admin. The user must sign in now and choose a new password.")
 },
 
 deactivate = {
   need(2, 'deactivate <id> "<reason>"')
-  id <- args[2]; reason <- check_reason(args[3]); old <- NA
-  new <- as.character(Sys.Date() - 1)
+  id <- args[2]; reason <- check_reason(args[3])
+  new <- as.character(gxp_utc_today() - 1)
+  st_pre <- gxp_store_read(); i_pre <- user_row(st_pre, id)
+  old <- st_pre$credentials$expire[i_pre]
+  log_admin("user_deactivated", id, list(expire = list(old = old, new = new)), reason)
   gxp_store_update(function(store) {
     i <- user_row(store, id)
-    old <<- store$credentials$expire[i]
     store$credentials$expire[i] <- new
     store
   })
-  log_admin("user_deactivated", id, list(expire = list(old = old, new = new)), reason)
   say("Deactivated ", id, ". The account is kept; the ID cannot be used again.")
 },
 
@@ -212,10 +231,12 @@ archive = {
     paste0("git ", tag, if (length(git("status", "--porcelain", "--untracked-files=no")) > 0) " with local changes" else "")
   } else "not a git checkout"
   tag <- paste0(tag, "; app version ", APP_VERSION)
-  old <- setwd(app_dir)
-  utils::zip(release, intersect(c("app.R", "R", "www", "gxp", "cdisc", "converters", "data", "validation"), list.files()),
-             flags = "-r9Xq")
-  setwd(old)
+  local({
+    old <- setwd(app_dir)
+    on.exit(setwd(old), add = TRUE)
+    utils::zip(release, intersect(c("app.R", "R", "www", "gxp", "cdisc", "converters", "data", "validation"), list.files()),
+               flags = "-r9Xq")
+  })
   for (f in c("renv.lock", "release_manifest.csv", "validation_results.csv", "validation_environment.txt",
               "NCA_Assistant_URS.docx", "NCA_Assistant_IQOQPQ.docx")) {
     src <- file.path(app_dir, "validation", f)
@@ -232,8 +253,8 @@ archive = {
     "# Restoring this archive", "",
     sprintf("Archived %s by %s from %s (%s). App release: %s.", gxp_utc_now(), acting, Sys.info()[["nodename"]], cfg$org, tag), "",
     "1. Unzip `app_release.zip` into an empty folder.",
-    "2. Install the package versions of the release: `renv::restore(lockfile = \"renv.lock\")`. On Linux, install",
-    "   the system libraries first (user manual, appendix on controlled installations, step 1).",
+    "2. From that unzipped folder, install the package versions of the release: `renv::restore(lockfile = \"validation/renv.lock\")`.",
+    "   On Linux, install the system libraries first (user manual, appendix on controlled installations, step 1).",
     "3. Copy this folder (not the original) to a writable location, and copy the user store `users.sqlite` of the",
     "   installation into it if accounts are needed; without it, the trail and records can still be verified.",
     "4. Set NCA_GXP_DIR to that copy, NCA_GXP_KEY and NCA_GXP_ORG, and start the app with `shiny::runApp()`.",

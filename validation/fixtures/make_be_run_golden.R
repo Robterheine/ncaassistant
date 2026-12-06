@@ -66,12 +66,17 @@ be_golden_shared <- function(file, exclusions = NULL) {
   raw <- read_pk_file(file, list())
   cm <- auto_detect_columns(names(raw))
   cm <- cm[!vapply(cm, function(v) is.null(v) || identical(v, ""), logical(1))]
-  qc <- tryCatch(run_data_quality(raw, cm, lloq = 0), error = function(e) NULL)
-  ds <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1", door = "flat", file_name = basename(file),
+  lloq_val <- if (basename(file) %in% c("example_be_parallel.csv", "example_be_replicate_2x2x4.csv", "example_blq.csv")) 0.5 else 0
+  if (lloq_val == 0 && !is.null(cm$conc) && cm$conc %in% names(raw)) {
+    sug <- blq_text_summary(raw[[cm$conc]])$suggested_lloq
+    if (!is.null(sug)) lloq_val <- sug
+  }
+  qc <- tryCatch(run_data_quality(raw, cm, lloq = lloq_val), error = function(e) NULL)
+  ds <- prepare_pk_dataset(raw, cm, list(lloq = lloq_val, blq_rule = "rule1", door = "flat", file_name = basename(file),
                                          file_path = file, read_args = list(), qc = qc,
                                          interlocks = run_interlocks(raw, cm), exclusions = exclusions))
   shiny::reactiveValues(
-    raw_data = raw, pk_data = ds$data, col_map = cm, study_info = list(design = ds$design, lloq = 0, blq_rule = "rule1",
+    raw_data = raw, pk_data = ds$data, col_map = cm, study_info = list(design = ds$design, lloq = lloq_val, blq_rule = "rule1",
       file_name = basename(file), file_path = file, source = "example", read_args = list(), door = "flat",
       units = units_in_data(raw), adnca = NULL),
     data_ready = TRUE, nca_results = NULL, nca_settings = NULL, partial_aucs = NULL, be_results = NULL,

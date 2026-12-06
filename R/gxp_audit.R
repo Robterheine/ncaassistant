@@ -57,7 +57,7 @@ gxp_check_startup <- function(app_dir = ".") {
     if (!nzchar(cfg$org)) "NCA_GXP_ORG is not set",
     if (!file.exists(cfg$users)) "users.sqlite is missing (run gxp/manage_users.R init)",
     if (!file.exists(cfg$trail)) "audit.sqlite is missing (run gxp/manage_users.R init)",
-    unlist(lapply(c("shinymanager", "DBI", "RSQLite"), function(p)
+    unlist(lapply(c("shinymanager", "scrypt", "openssl", "DBI", "RSQLite"), function(p)
       if (!requireNamespace(p, quietly = TRUE)) paste("package", p, "is not installed"))))
   if (length(problems) > 0)
     stop("Controlled mode is configured (NCA_GXP_DIR) but cannot start: ",
@@ -111,16 +111,20 @@ audit_init <- function(path, user, role = "system owner", org = "", details = li
 }
 
 #' Append one entry; stops on any failure and leaves no partial row
+#' @param precheck Optional function(con) run inside BEGIN IMMEDIATE before insert;
+#'   if it stops, the transaction rolls back with no row written.
 #' @return list(seq, hash), invisibly
 audit_append <- function(event, object = NULL, sha256 = NULL, details = list(),
                          reason = NULL, user, role, session = NULL,
-                         org = gxp_config()$org, path = gxp_config()$trail) {
+                         org = gxp_config()$org, path = gxp_config()$trail,
+                         precheck = NULL) {
   if (is.null(path) || !file.exists(path)) stop("The audit trail is not available.", call. = FALSE)
   con <- .audit_connect(path)
   on.exit(DBI::dbDisconnect(con))
   DBI::dbExecute(con, "BEGIN IMMEDIATE")
   ok <- FALSE
   on.exit(if (!ok) try(DBI::dbExecute(con, "ROLLBACK"), silent = TRUE), add = TRUE, after = FALSE)
+  if (is.function(precheck)) precheck(con)
   last <- DBI::dbGetQuery(con, "SELECT seq, hash FROM trail ORDER BY seq DESC LIMIT 1")
   seq  <- if (nrow(last) > 0) last$seq[1] + 1L else 1L
   prev <- if (nrow(last) > 0) last$hash[1] else strrep("0", 64)
@@ -230,38 +234,91 @@ gxp_user <- function(session = shiny::getDefaultReactiveDomain()) {
   session$userData$gxp
 }
 
-gxp_failure_modal <- function(session = shiny::getDefaultReactiveDomain()) {
+gxp_failure_modal <- function(session = shiny::getDefaultReactiveDomain(),
+                              text = paste("This action was not carried out because it could not be recorded in the",
+                                           "audit trail. Your data and settings are unchanged. Please contact the system owner.")) {
   if (is.null(session)) return(invisible())
-  shiny::showModal(shiny::modalDialog(
-    title = "Not carried out",
-    paste("This action was not carried out because it could not be recorded in the",
-          "audit trail. Your data and settings are unchanged. Please contact the system owner."),
-    easyClose = TRUE, footer = shiny::modalButton("Close")), session = session)
+  tryCatch(shiny::showModal(shiny::modalDialog(
+    title = "Not carried out", text,
+    easyClose = TRUE, footer = shiny::modalButton("Close")), session = session),
+    error = function(e) NULL)
 }
+
+GXP_ANALYST_EVENTS <- c("data_loaded", "analysis_run", "export_downloaded",
+                        "record_created", "exclusion_added", "exclusion_restored",
+                        "exclusion_imported")
 
 #' Write an audit entry before the action it belongs to (fail closed)
 #'
 #' Returns TRUE when the action may go ahead: always in open mode, and in
-#' controlled mode only when the entry was written. On failure it shows the
-#' failure dialog and returns FALSE; the caller then does nothing.
+#' controlled mode only when the user is authorised, active, unlocked and the
+#' entry was written. On failure it shows the failure dialog and returns FALSE.
 #' @param ... Passed to audit_append() (event, object, sha256, details, reason)
-gxp_guard <- function(..., session = shiny::getDefaultReactiveDomain()) {
+gxp_guard <- function(..., precheck = NULL, session = shiny::getDefaultReactiveDomain()) {
   if (!gxp_enabled()) return(TRUE)
   u <- gxp_user(session)
+  args_list <- list(...)
+  ev_arg <- if (!is.null(names(args_list)) && "event" %in% names(args_list)) args_list$event else
+            if (length(args_list) >= 1L) args_list[[1L]] else ""
+  if (!is.null(session) && is.character(ev_arg) && length(ev_arg) == 1L && ev_arg %in% GXP_ANALYST_EVENTS) {
+    uid <- .or(u$user, "")
+    sess_roles <- strsplit(.or(u$roles, ""), ";", fixed = TRUE)[[1]]
+    if (!nzchar(uid) || !"analyst" %in% sess_roles) {
+      gxp_alert("unauthorised_action", if (nzchar(uid)) uid else "unknown",
+                sprintf("%s attempted without the analyst role", ev_arg), session = session)
+      gxp_failure_modal(session, "Only an analyst may load data, run analyses, change exclusions or export results.")
+      return(FALSE)
+    }
+    cfg <- gxp_config()
+    if (!is.null(cfg) && file.exists(cfg$users)) {
+      st <- tryCatch(gxp_store_read(), error = function(e) NULL)
+      exp_d <- if (!is.null(st)) st$credentials$expire[st$credentials$user == uid] else character(0)
+      deact <- length(exp_d) == 1L && !is.na(exp_d) && nzchar(exp_d) && as.Date(exp_d) < gxp_utc_today()
+      if (is.null(st) || !uid %in% st$credentials$user || deact ||
+          !gxp_has_role_now(uid, "analyst", st) || gxp_is_locked(uid, st)) {
+        gxp_alert("unauthorised_action", uid,
+                  sprintf("%s refused: account deactivated, locked or analyst role removed", ev_arg), session = session)
+        gxp_failure_modal(session, "Your account is deactivated, locked, or no longer holds the analyst role.")
+        return(FALSE)
+      }
+    }
+  }
+  err_msg <- NULL
   ok <- tryCatch({
     audit_append(..., user = .or(u$user, "unknown"), role = .or(u$roles, "unknown"),
-                 session = if (!is.null(session)) substr(session$token, 1, 8) else NULL)
+                 session = if (!is.null(session)) substr(session$token, 1, 8) else NULL,
+                 precheck = precheck)
     TRUE
-  }, error = function(e) FALSE)
-  if (!ok) gxp_failure_modal(session)
+  }, error = function(e) { err_msg <<- conditionMessage(e); FALSE })
+  if (!ok) {
+    if (identical(err_msg, "already_signed")) {
+      gxp_failure_modal(session, "This record has already been reviewed.")
+    } else {
+      gxp_failure_modal(session)
+    }
+  }
   ok
 }
 
 sha256_file <- function(path) digest::digest(file = path, algo = "sha256")
 
-#' SHA-256 of values typed in by hand (times and concentrations)
-sha256_values <- function(...) {
-  digest::digest(paste(vapply(list(...), function(v) paste(format(v, digits = 15), collapse = ","), ""),
+#' SHA-256 of values typed in by hand (matches manual_entry.csv bytes)
+sha256_values <- function(time_vec, conc_vec = NULL, is_blq = NULL, ...) {
+  if (!is.null(conc_vec) && length(time_vec) == length(conc_vec)) {
+    tf <- tempfile("manual_sha_", fileext = ".csv")
+    on.exit(unlink(tf), add = TRUE)
+    man_df <- data.frame(
+      Time = suppressWarnings(as.numeric(as.character(time_vec))),
+      Concentration = suppressWarnings(as.numeric(as.character(conc_vec)))
+    )
+    if (!is.null(is_blq) && length(is_blq) == nrow(man_df) && any(is_blq %in% TRUE)) {
+      man_df$Is_BLQ <- as.logical(is_blq)
+    }
+    utils::write.csv(man_df, tf, row.names = FALSE)
+    return(sha256_file(tf))
+  }
+  vals <- c(list(time_vec), if (!is.null(conc_vec)) list(conc_vec), list(...))
+  digest::digest(paste(vapply(vals, function(v) paste(format(v, digits = 15), collapse = ","), ""),
                        collapse = "|"), algo = "sha256", serialize = FALSE)
 }
 
@@ -409,14 +466,15 @@ gxp_store_update <- function(fun, path = gxp_config()$users, key = gxp_config()$
 # its lock. shinymanager is never asked to count failures or force a password
 # change: it would rewrite the user store without that lock.
 
-#' Failed sign-ins or signatures since the user's last good sign-in, signature, password change, reset or creation
+#' Failed sign-ins, signatures or current-password checks since the user's last good sign-in, signature, password change, reset or creation
 gxp_failed_since <- function(user, tr) {
-  is_auth <- tr$object %in% user & tr$event %in%
-    c("login_ok", "login_failed", "password_changed", "password_reset", "user_added")
+  is_pwd_fail <- tr$object %in% user & tr$event == "password_change_failed" & !grepl("not saved", tr$details)
+  is_auth <- (tr$object %in% user & tr$event %in%
+    c("login_ok", "login_failed", "password_changed", "password_reset", "user_added")) | is_pwd_fail
   is_sig <- tr$user %in% user & tr$event %in%
     c("signature_failed", "record_signed", "trail_reviewed")
   mine <- tr$event[is_auth | is_sig]
-  bad <- mine %in% c("login_failed", "signature_failed")
+  bad <- mine %in% c("login_failed", "signature_failed", "password_change_failed")
   last_good <- max(c(0L, which(!bad)))
   sum(bad[seq_along(mine) > last_good])
 }

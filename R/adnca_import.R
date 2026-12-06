@@ -74,10 +74,10 @@ adnca_inspect <- function(d) {
     lloq        = if ("PCLLOQ" %in% names(d)) sort(unique(d$PCLLOQ[!is.na(d$PCLLOQ)])) else numeric(0),
     n_anl01fl_excluded = if ("ANL01FL" %in% names(d)) sum(is.na(d$ANL01FL) | toupper(trimws(d$ANL01FL)) != "Y") else NA_integer_,
     n_not_done  = if ("PCSTAT" %in% names(d)) sum(!is.na(d$PCSTAT) & toupper(d$PCSTAT) == "NOT DONE") else 0L,
-    n_derived   = if ("DTYPE" %in% names(d)) sum(!is.na(d$DTYPE) & trimws(d$DTYPE) != "") else 0L,
-    treatment_var = .first_present(d, c("TRTP", "TRTA", "TRT01P", "TRT01A")),
+    n_derived   = if ("DTYPE" %in% names(d)) sum(!is.na(d$DTYPE) & trimws(d$DTYPE) != "" & toupper(trimws(d$DTYPE)) != "COPY") else 0L,
+    treatment_var = .first_present(d, c("TRTA", "TRTP", "TRT01A", "TRT01P")),
     period_var    = .first_present(d, "APERIOD"),
-    sequence_var  = .first_present(d, c("TRTSEQP", "TRTSEQA")),
+    sequence_var  = .first_present(d, c("TRTSEQA", "TRTSEQP")),
     dose_var      = .first_present(d, c("DOSEA", "DOSEP"))
   )
 }
@@ -114,34 +114,18 @@ adnca_convert <- function(d, time, paramcd = NULL, pcspec = NULL, zero_predose =
            ".")
   }
 
-  # --- Record selection -----------------------------------------------------
-  if ("ANL01FL" %in% names(d)) {
-    keep <- !is.na(d$ANL01FL) & toupper(trimws(d$ANL01FL)) == "Y"
-    if (!any(keep))
-      refuse("no record has ANL01FL = \"Y\" (values found: ",
-             paste(utils::head(unique(ifelse(is.na(d$ANL01FL), "missing", d$ANL01FL)), 5), collapse = ", "),
-             "), so nothing is selected for analysis.")
-    notes <- c(notes, sprintf("ANL01FL: kept %d record(s) with ANL01FL = \"Y\"; dropped %d.",
-                              sum(keep), sum(!keep)))
-    d <- d[keep, , drop = FALSE]
-  } else {
-    notes <- c(notes, "ANL01FL: not present; no analysis-flag selection applied.")
-  }
-  if ("PCSTAT" %in% names(d)) {
-    nd <- !is.na(d$PCSTAT) & toupper(d$PCSTAT) == "NOT DONE"
-    notes <- c(notes, sprintf("PCSTAT: dropped %d record(s) with PCSTAT = \"NOT DONE\".", sum(nd)))
-    d <- d[!nd, , drop = FALSE]
-  }
-  if ("DTYPE" %in% names(d)) {
-    derived <- !is.na(d$DTYPE) & trimws(d$DTYPE) != ""
-    if (any(derived))
-      refuse(sum(derived), " record(s) have DTYPE populated (",
-             paste(unique(d$DTYPE[derived]), collapse = ", "), "). These are derived records, ",
-             "for example BLQ values already imputed upstream. Applying the app's BLQ rule on ",
-             "top would impute twice. Supply the dataset without derived records.")
+  # --- Drop dosing / non-observation rows if EVID is present ----------------
+  if ("EVID" %in% names(d)) {
+    ev_num <- suppressWarnings(as.numeric(as.character(d$EVID)))
+    non_obs <- !is.na(ev_num) & ev_num != 0
+    if (any(non_obs)) {
+      notes <- c(notes, sprintf("EVID: dropped %d non-observation record(s) with EVID != 0.", sum(non_obs)))
+      d <- d[!non_obs, , drop = FALSE]
+    }
+    if (nrow(d) == 0L) refuse("no observation records remain after filtering EVID = 0.")
   }
 
-  # --- One analyte, one matrix ------------------------------------------------
+  # --- One analyte, one matrix (before ANL01FL / DTYPE so unselected analytes do not block) ---
   select_one <- function(var, chosen, label) {
     if (!var %in% names(d)) return(invisible(NULL))
     vals <- unique(d[[var]][!is.na(d[[var]])])
@@ -161,6 +145,37 @@ adnca_convert <- function(d, time, paramcd = NULL, pcspec = NULL, zero_predose =
   select_one(if ("PARAMCD" %in% names(d)) "PARAMCD" else "PCTESTCD", paramcd, "Analyte")
   select_one("PCSPEC", pcspec, "Matrix")
 
+  # --- Record selection -----------------------------------------------------
+  if ("ANL01FL" %in% names(d)) {
+    keep <- !is.na(d$ANL01FL) & toupper(trimws(d$ANL01FL)) == "Y"
+    if (!any(keep))
+      refuse("no record has ANL01FL = \"Y\" (values found: ",
+             paste(utils::head(unique(ifelse(is.na(d$ANL01FL), "missing", d$ANL01FL)), 5), collapse = ", "),
+             "), so nothing is selected for analysis.")
+    notes <- c(notes, sprintf("ANL01FL: kept %d record(s) with ANL01FL = \"Y\"; dropped %d.",
+                              sum(keep), sum(!keep)))
+    d <- d[keep, , drop = FALSE]
+  } else {
+    notes <- c(notes, "ANL01FL: not present; no analysis-flag selection applied.")
+  }
+  if ("PCSTAT" %in% names(d)) {
+    nd <- !is.na(d$PCSTAT) & toupper(d$PCSTAT) == "NOT DONE"
+    notes <- c(notes, sprintf("PCSTAT: dropped %d record(s) with PCSTAT = \"NOT DONE\".", sum(nd)))
+    d <- d[!nd, , drop = FALSE]
+  }
+  if ("DTYPE" %in% names(d)) {
+    dt_clean <- ifelse(is.na(d$DTYPE), "", toupper(trimws(as.character(d$DTYPE))))
+    is_copy <- dt_clean == "COPY"
+    derived <- nzchar(dt_clean) & !is_copy
+    if (any(derived))
+      refuse(sum(derived), " record(s) have DTYPE populated (",
+             paste(unique(d$DTYPE[derived]), collapse = ", "), "). These are derived records, ",
+             "for example BLQ values already imputed upstream. Applying the app's BLQ rule on ",
+             "top would impute twice. Supply the dataset without derived records.")
+    if (any(is_copy))
+      notes <- c(notes, sprintf("DTYPE: kept %d record(s) with DTYPE = \"COPY\" (carry-forward baseline/trough).", sum(is_copy)))
+  }
+
   # --- Units and LLOQ -----------------------------------------------------------
   units <- list()
   for (v in intersect(c("AVALU", "PCSTRESU", "RRLTU", "DOSEU"), names(d))) {
@@ -173,8 +188,21 @@ adnca_convert <- function(d, time, paramcd = NULL, pcspec = NULL, zero_predose =
   if ("PCLLOQ" %in% names(d)) {
     l <- unique(d$PCLLOQ[!is.na(d$PCLLOQ)])
     if (length(l) > 1) refuse("more than one LLOQ in PCLLOQ (", paste(l, collapse = ", "), ").")
-    if (length(l) == 1) { lloq <- l; notes <- c(notes, sprintf("LLOQ (PCLLOQ): %s — use this as the LLOQ in the app.", l)) }
+    if (length(l) == 1) { lloq <- l; notes <- c(notes, sprintf("LLOQ (PCLLOQ): %s - use this as the LLOQ in the app.", l)) }
   }
+
+  # --- Profile variables (actual treatment/sequence preferred over planned) -----
+  trt_var <- .first_present(d, c("TRTA", "TRTP", "TRT01A", "TRT01P"))
+  per_var <- .first_present(d, "APERIOD")
+  seq_var <- .first_present(d, c("TRTSEQA", "TRTSEQP"))
+  dose_var <- .first_present(d, c("DOSEA", "DOSEP"))
+  if (all(c("TRTA", "TRTP") %in% names(d)) && !identical(as.character(d$TRTA), as.character(d$TRTP))) {
+    notes <- c(notes, "Treatment: used actual treatment TRTA (differs from planned TRTP on at least one record).")
+  }
+  if (all(c("TRTSEQA", "TRTSEQP") %in% names(d)) && !identical(as.character(d$TRTSEQA), as.character(d$TRTSEQP))) {
+    notes <- c(notes, "Sequence: used actual sequence TRTSEQA (differs from planned TRTSEQP on at least one record).")
+  }
+  prof <- paste(d$USUBJID, if (!is.null(trt_var)) d[[trt_var]], if (!is.null(per_var)) d[[per_var]], sep = "||")
 
   # --- Time ---------------------------------------------------------------------
   t_raw <- d[[time]]
@@ -186,6 +214,13 @@ adnca_convert <- function(d, time, paramcd = NULL, pcspec = NULL, zero_predose =
   if (anyNA(t)) refuse(sum(is.na(t)), " record(s) have no ", time, ".")
   if (any(t < 0)) {
     if (time == "ARRLT" && isTRUE(zero_predose)) {
+      pos_max <- tapply(pmax(t, 0), prof, max)
+      p_max <- as.numeric(pos_max[match(prof, names(pos_max))])
+      too_early <- t < 0 & p_max > 0 & t < -0.5 * p_max
+      if (any(too_early))
+        refuse(sum(too_early), " ARRLT value(s) are far before dosing (e.g. ",
+               signif(min(t[too_early]), 4), " vs profile span ", signif(p_max[which.min(t)][1], 4),
+               "). Pre-dose clamping only sets pre-dose draws near time 0 to 0, not prior-period samples.")
       notes <- c(notes, sprintf("ARRLT: %d negative pre-dose time(s) set to 0 (zero_predose = TRUE, as MRRLT).",
                                 sum(t < 0)))
       t[t < 0] <- 0
@@ -200,12 +235,6 @@ adnca_convert <- function(d, time, paramcd = NULL, pcspec = NULL, zero_predose =
                             switch(time, NRRLT = "nominal", ARRLT = "actual", MRRLT = "actual, pre-dose at 0")))
 
   # --- Profile structure ----------------------------------------------------------
-  trt_var <- .first_present(d, c("TRTP", "TRTA", "TRT01P", "TRT01A"))
-  per_var <- .first_present(d, "APERIOD")
-  seq_var <- .first_present(d, c("TRTSEQP", "TRTSEQA"))
-  dose_var <- .first_present(d, c("DOSEA", "DOSEP"))
-  prof <- paste(d$USUBJID, if (!is.null(trt_var)) d[[trt_var]], if (!is.null(per_var)) d[[per_var]], sep = "||")
-
   starts <- tapply(t, prof, min); spans <- tapply(t, prof, function(x) diff(range(x)))
   # The same rule as a flat upload (interlock_profile_start): after half the sampled span
   late <- which(starts > 0 & starts > 0.5 * spans)
@@ -230,7 +259,7 @@ adnca_convert <- function(d, time, paramcd = NULL, pcspec = NULL, zero_predose =
   if (!is.null(trt_var)) {
     n_trt <- length(unique(d[[trt_var]]))
     notes <- c(notes, sprintf("Treatment (%s): %d level(s)%s.", trt_var, n_trt,
-                              if (n_trt > 2) " — the app's bioequivalence analysis needs exactly 2" else ""))
+                              if (n_trt > 2) " - the app's bioequivalence analysis needs exactly 2" else ""))
   }
 
   # --- Missing concentrations -----------------------------------------------------

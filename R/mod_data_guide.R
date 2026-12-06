@@ -105,7 +105,7 @@ data_guide_ui <- function() {
           tags$div(
             tags$h6(class = "fw-semibold", "Parallel groups"),
             tags$p(class = "small text-muted",
-                   "12 subjects, 6 on Test and 6 on Reference, one period each. ",
+                   "12 subjects, 6 on Test and 6 on Reference, one period each, with '<0.5' BLQ tail entries (LLOQ 0.5 ng/mL). ",
                    "Use with Bioequivalence (Parallel groups)."),
             downloadButton("dl_example_parallel", "example_be_parallel.csv",
                            class = "btn-outline-primary btn-sm mb-3")
@@ -116,7 +116,7 @@ data_guide_ui <- function() {
           tags$div(
             tags$h6(class = "fw-semibold", "2×2×4 full replicate"),
             tags$p(class = "small text-muted",
-                   "12 subjects, sequences TRTR and RTRT. Use with Bioequivalence ",
+                   "12 subjects, sequences TRTR and RTRT, with '<0.5' BLQ tail entries (LLOQ 0.5 ng/mL). Use with Bioequivalence ",
                    "(2×2×4 full replicate); shows the within-subject variability table."),
             downloadButton("dl_example_replicate", "example_be_replicate_2x2x4.csv",
                            class = "btn-outline-primary btn-sm")
@@ -124,7 +124,7 @@ data_guide_ui <- function() {
           tags$div(
             tags$h6(class = "fw-semibold", "CDISC ADNCA dataset"),
             tags$p(class = "small text-muted",
-                   "12 subjects, 2×2 crossover in ADNCA layout (USUBJID, AVAL, NRRLT, ARRLT, ",
+                   "12 subjects, 2×2 crossover in ADNCA layout (USUBJID, AVAL, NRRLT, ARRLT, PCLLOQ = 0.1, ",
                    "ANL01FL, ...). Upload with 'What kind of file?' set to CDISC ADNCA dataset."),
             downloadButton("dl_example_adnca", "example_adnca.csv",
                            class = "btn-outline-primary btn-sm")
@@ -736,8 +736,8 @@ data_guide_ui <- function() {
         ),
         tags$h6(class = "fw-semibold", "What the app does with it"),
         tags$ul(class = "small",
-          tags$li("Keeps records with ANL01FL = 'Y' and drops PCSTAT = 'NOT DONE'."),
-          tags$li("Refuses derived records (DTYPE filled in), more than one unit or LLOQ, more than one analyte or matrix without a choice, duplicate times within a profile, and AVAL missing without a BLQ result."),
+          tags$li("Keeps observation records (EVID = 0 when EVID is present) with ANL01FL = 'Y', drops PCSTAT = 'NOT DONE', and uses actual treatment/sequence (TRTA, TRTSEQA) when present before falling back to planned (TRTP, TRTSEQP)."),
+          tags$li("Allows trough-copy records (DTYPE = 'COPY') with a note, refuses other derived records (DTYPE filled in), more than one unit or LLOQ, more than one analyte or matrix without a choice, duplicate times within a profile, and AVAL missing without a BLQ result."),
           tags$li("Passes BLQ results (for example '<0.5' in PCORRES) to the BLQ rule you choose.")
         ),
         tags$p(class = "small",

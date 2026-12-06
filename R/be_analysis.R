@@ -231,6 +231,10 @@ be_covariate_checks <- function(be_data, spec, trt_col, subj_col, rows = rep(TRU
         ". Complete the data or leave that covariate out. Nobody is dropped silently."))
       next
     }
+    if (spec$type[i] == "categorical" || is.factor(v)) {
+      v <- droplevels(factor(v))
+      d[[spec$col[i]]] <- v
+    }
     if (length(unique(v)) < 2) {
       errors <- c(errors, paste0("The covariate '", nm, "' has the same value for every subject, so it cannot adjust anything."))
     } else if (spec$type[i] == "categorical") {
@@ -289,11 +293,19 @@ suggest_reference_treatment <- function(levels) {
 #' parallel design this is the total (between + within) CV, which is what a
 #' parallel-design sample size needs. With covariates the MSE is the residual
 #' after adjustment; unadjusted = TRUE gives the CV without adjustment.
-within_cv_from_be <- function(ci_table, param = "CMAX", unadjusted = FALSE) {
+#' For a 2x3x3 partial replicate on the FDA RSABE scaled route, MSE is the
+#' variance of I = T - 0.5*(R1 + R2), equal to sigma_WT^2 + 0.5*sigma_WR^2
+#' (= 1.5*sigma_W^2 under equal variances), so MSE is divided by 1.5.
+within_cv_from_be <- function(ci_table, param = "CMAX", unadjusted = FALSE, design = NULL) {
   if (is.null(ci_table) || !all(c("Parameter", "Scale", "MSE") %in% names(ci_table))) return(NA_real_)
   i <- match(param, ci_table$Parameter)
-  mse <- if (unadjusted && "Unadj_MSE" %in% names(ci_table)) ci_table$Unadj_MSE[i] else ci_table$MSE[i]
+  use_unadj <- unadjusted && "Unadj_MSE" %in% names(ci_table)
+  mse <- if (use_unadj) ci_table$Unadj_MSE[i] else ci_table$MSE[i]
   if (is.na(i) || !grepl("^Ratio", ci_table$Scale[i]) || !is.finite(mse)) return(NA_real_)
+  if (!use_unadj && identical(design, "2x3x3") && "Model" %in% names(ci_table) &&
+      isTRUE(grepl("^RSABE", ci_table$Model[i]))) {
+    mse <- mse / 1.5
+  }
   100 * sqrt(exp(mse) - 1)
 }
 
@@ -311,13 +323,12 @@ round_half_up <- function(x, digits = 2) {
 
 #' Is a confidence interval within the acceptance limits?
 #'
-#' The limits are compared after rounding the CI to two decimals, as in FDA
-#' "Statistical Approaches to Establishing Bioequivalence" (May 2026): "the
-#' rounded confidence interval value should be at least 80.00 percent and not
-#' more than 125.00 percent". Halves round up, as in SAS (round_half_up()).
-#' The table shows the same rounded values.
+#' Both the confidence interval and the acceptance limits are compared at two
+#' decimal places using round_half_up(), matching the two-decimal values shown
+#' in the results table (including widened ABEL limits such as 69.84-143.19%).
 be_limits_pass <- function(ci_lo, ci_hi, lower, upper) {
-  round_half_up(ci_lo, 2) >= lower && round_half_up(ci_hi, 2) <= upper
+  round_half_up(ci_lo, 2) >= round_half_up(lower, 2) &&
+    round_half_up(ci_hi, 2) <= round_half_up(upper, 2)
 }
 
 #' Parameters compared as a ratio without a bioequivalence verdict
@@ -540,12 +551,18 @@ fit_be_parameter <- function(be_data, param, design, model_type = "fixed",
 
   cov_warnings <- character(0)
   if (!is.null(covariates)) {
+    ok_cov <- !is.na(be_data$.response)
     chk <- be_covariate_checks(be_data, covariates, trt_col, subj_col,
-                               rows = !is.na(be_data$.response), design = design)
+                               rows = ok_cov, design = design)
     if (length(chk$errors) > 0)
       stop(structure(class = c("be_covariate_error", "error", "condition"),
                      list(message = paste(chk$errors, collapse = " "), call = NULL)))
     cov_warnings <- chk$warnings
+    for (i in which(covariates$type == "categorical")) {
+      cc <- covariates$col[i]
+      lv_used <- unique(as.character(be_data[[cc]][ok_cov & !is.na(be_data[[cc]])]))
+      be_data[[cc]] <- factor(as.character(be_data[[cc]]), levels = intersect(levels(factor(be_data[[cc]])), lv_used))
+    }
   }
 
   # In a two-period crossover (and the paired comparison) a subject without a
@@ -563,10 +580,15 @@ fit_be_parameter <- function(be_data, param, design, model_type = "fixed",
     orphan <- ok & !as.character(be_data[[subj_col]]) %in% intersect(s_ref, s_tst)
     n_incomplete <- length(unique(as.character(be_data[[subj_col]][orphan])))
     be_data$.response[orphan] <- NA
+  } else if (design %in% c("2x2x3", "2x3x3", "2x2x4")) {
+    n_per_exp <- BE_DESIGNS$n_periods[BE_DESIGNS$code == design]
+    obs_k <- table(as.character(be_data[[subj_col]][!is.na(be_data$.response)]))
+    if (length(n_per_exp) == 1L && length(obs_k) > 0L)
+      n_incomplete <- as.integer(sum(obs_k < n_per_exp))
   }
 
   # Guard: if Sequence has only 1 level, drop it (prevents lm() crash)
-  if (!is.null(seq_col) && length(unique(be_data[[seq_col]])) < 2) {
+  if (!is.null(seq_col) && length(unique(be_data[[seq_col]][!is.na(be_data$.response)])) < 2) {
     seq_col <- NULL
   }
 
@@ -634,20 +656,31 @@ fit_be_parameter <- function(be_data, param, design, model_type = "fixed",
     } else {
       # drop1 with F-test gives Type III SS for lm objects.
       tbl <- drop1(fit, test = "F")
-      # Sequence is a between-subject effect and is aliased with Subject, so
-      # drop1() reports it with 0 df. Test it the crossover way instead:
-      # sequential SS for Sequence (entered first) against Subject(Sequence).
+      # Sequence is nested above Subject, so drop1(fit) reports 0 df. Compute
+      # Type III SS(Sequence | Period, Treatment) so unbalanced designs and
+      # 2x2x3 (TRT/RTR) are not polluted by Period or Treatment effects, and
+      # test against Subject(Sequence). In balanced 2x2x2/2x3x3/2x2x4 this
+      # equals the sequential SS to machine precision.
       if (!is.null(seq_col) && all(c(seq_col, subj_col) %in% rownames(tbl))) {
-        a1 <- anova(fit)
-        if (seq_col %in% rownames(a1) && identical(rownames(a1)[1], seq_col)) {
-          df_seq  <- a1[seq_col, "Df"];   ss_seq  <- a1[seq_col, "Sum Sq"]
-          df_subj <- tbl[subj_col, "Df"]; ss_subj <- tbl[subj_col, "Sum of Sq"]
+        marg_terms <- c(seq_col, if (!is.null(per_col)) per_col, trt_col)
+        m_spt <- tryCatch(drop1(lm(as.formula(paste(".response ~", paste(marg_terms, collapse = " + "))),
+                                   data = be_data, na.action = na.exclude)), error = function(e) NULL)
+        df_subj <- tbl[subj_col, "Df"]; ss_subj <- tbl[subj_col, "Sum of Sq"]
+        if (!is.null(m_spt) && seq_col %in% rownames(m_spt) && m_spt[seq_col, "Df"] > 0 && df_subj > 0) {
+          df_seq <- m_spt[seq_col, "Df"]; ss_seq <- m_spt[seq_col, "Sum of Sq"]
           f_seq <- (ss_seq / df_seq) / (ss_subj / df_subj)
           tbl[seq_col, "Df"]        <- df_seq
           tbl[seq_col, "Sum of Sq"] <- ss_seq
           tbl[seq_col, "F value"]   <- f_seq
           tbl[seq_col, "Pr(>F)"]    <- pf(f_seq, df_seq, df_subj, lower.tail = FALSE)
         }
+      }
+      if (!is.null(covariates) && nrow(covariates) > 0) {
+        rn <- rownames(tbl)
+        cov_labels <- paste0(covariates$name, ifelse(covariates$transform == "log", " (natural log)", ""))
+        idx_c <- match(rn, covariates$col)
+        rn[!is.na(idx_c)] <- cov_labels[idx_c[!is.na(idx_c)]]
+        rownames(tbl) <- rn
       }
       tbl
     }
@@ -1121,7 +1154,7 @@ be_m13a_checks <- function(pk_data, col_map, nca_res, ci_df, is_ss = FALSE, excl
 planner_cv_offer <- function(be_results, analysis_type, planner_design, param = "CMAX") {
   # The planner assumes no adjustment, so it takes the unadjusted CV; the CV
   # left after adjustment is offered beside it (parallel groups with covariates)
-  cv <- within_cv_from_be(be_results$ci_table, param, unadjusted = TRUE)
+  cv <- within_cv_from_be(be_results$ci_table, param, unadjusted = TRUE, design = be_results$design)
   if (is.na(cv)) return(NULL)
   be_parallel <- identical(be_design_model(if (is.null(be_results$design)) "2x2x2" else be_results$design), "parallel")
   pl_parallel <- identical(planner_design, "parallel")
@@ -1137,7 +1170,7 @@ planner_cv_offer <- function(be_results, analysis_type, planner_design, param = 
     out <- list(cv = cv, cv_wr = NA_real_,
                 label = sprintf("Use the %s %s CV from my BE analysis (%.1f%%)", name,
                                 if (pl_parallel) "total" else "within-subject", cv))
-    cv_adj <- within_cv_from_be(be_results$ci_table, param)
+    cv_adj <- within_cv_from_be(be_results$ci_table, param, design = be_results$design)
     if (pl_parallel && "Unadj_MSE" %in% names(be_results$ci_table) && is.finite(cv_adj))
       out$adjusted <- list(cv = cv_adj,
                            label = sprintf("Use the %s residual CV after adjusting for %s (%.1f%%)", name,
@@ -1169,7 +1202,9 @@ parallel_welch_notes <- function(be_data, params, trt_col, be_lower = 80, be_upp
   if (length(lv) != 2) return(character(0))
   out <- character(0)
   for (p in params) {
-    y <- suppressWarnings(log(as.numeric(be_data[[p]])))
+    raw_v <- suppressWarnings(as.numeric(be_data[[p]]))
+    if (any(!is.na(raw_v) & (!is.finite(raw_v) | raw_v <= 0))) next
+    y <- suppressWarnings(log(raw_v))
     ok <- is.finite(y)
     r <- y[ok & be_data[[trt_col]] == lv[1]]; t <- y[ok & be_data[[trt_col]] == lv[2]]
     if (length(r) < 2 || length(t) < 2) next
@@ -1535,6 +1570,11 @@ run_be_analysis <- function(nca_res, pk_data, col_map, be_settings, nca_settings
                             be_m13a_checks(pk_data, cm, nca_res, NULL, isTRUE(s$is_steady_state), exclusions = exclusions)))
                             paste0("These checks use the data before your exclusions; with the exclusions ",
                                    "applied their outcome would differ."),
+                          if (identical(s$model_type, "mixed") && design_used$design %in% c("2x2x3", "2x3x3", "2x2x4"))
+                            paste0("Replicate design with the mixed-effects model: nlme::lme(~1|Subject) fits a random ",
+                                   "subject intercept with a single pooled residual variance across Test and Reference. ",
+                                   "It is not the FDA Appendix C replicate model (which allows separate Test and Reference ",
+                                   "variances, a subject-by-formulation interaction and Satterthwaite degrees of freedom)."),
                           if (identical(be_design_model(design_used$design), "parallel") && is.null(bd$covariates))
                             parallel_welch_notes(be_data, setdiff(params, c("TMAX", supportive, BE_NO_VERDICT_PARAMS)), trt_col_be,
                                                  s$be_lower, s$be_upper,
@@ -1622,4 +1662,73 @@ be_sequence_orders <- function(be_data, subj_col, trt_col, per_col, seq_col) {
   lab <- vapply(by_subject, function(i) as.character(d[[seq_col]])[i[1]], "")
   out <- vapply(split(pat, lab), function(x) names(sort(table(x), decreasing = TRUE))[1], "")
   out[order(names(out))]
+}
+
+#' Per-treatment PK summary statistics for a bioequivalence study
+#'
+#' Summarises each compared parameter by treatment on unexcluded profiles using
+#' summarize_pk_params(), for the Bioequivalence view and Excel/Record exports.
+be_pk_summary_sheet <- function(nca_res, params = NULL, units = NULL) {
+  if (is.null(nca_res) || !"Treatment" %in% names(nca_res)) return(NULL)
+  r <- if ("EXCL" %in% names(nca_res)) nca_res[!(nca_res$EXCL %in% 1), , drop = FALSE] else nca_res
+  if (nrow(r) == 0) return(NULL)
+  p_cand <- if (!is.null(params) && length(params) > 0) intersect(params, names(r)) else
+    intersect(c("CMAX", "TMAX", "AUCLST", "AUCIFO", "AUCTAU", "LAMZHL"), names(r))
+  if (length(p_cand) == 0 || !exists("summarize_pk_params")) return(NULL)
+  s <- summarize_pk_params(r, p_cand, group_col = "Treatment")
+  if (is.null(s) || nrow(s) == 0) return(NULL)
+  if (exists("friendly_name"))
+    s$Parameter <- vapply(s$Parameter, friendly_name, character(1), USE.NAMES = FALSE)
+  if (!is.null(units) && exists("add_units_to_labels"))
+    s$Parameter <- add_units_to_labels(s$Parameter, units)
+  names(s)[names(s) == "Group"] <- "Treatment"
+  s
+}
+
+#' Non-parametric descriptive summary of Tmax for bioequivalence studies
+#'
+#' Reports median and [min, max] per treatment on unexcluded profiles, and for
+#' crossover/paired designs with >= 2 paired subjects, the Hodges-Lehmann
+#' median within-subject difference (Test minus Reference) with its 90%
+#' distribution-free CI (when computable) and Wilcoxon signed-rank p-value.
+#' Descriptive only: no bioequivalence verdict is issued on Tmax.
+be_tmax_summary <- function(be_data, trt_col = "Treatment", subj_col = "Subject",
+                            design = "2x2x2", time_unit = "h") {
+  if (is.null(be_data) || !"TMAX" %in% names(be_data) || !trt_col %in% names(be_data)) return(NULL)
+  keep <- if ("EXCLUDED" %in% names(be_data)) is.na(be_data$EXCLUDED) | !nzchar(be_data$EXCLUDED) else rep(TRUE, nrow(be_data))
+  d <- be_data[keep, , drop = FALSE]
+  d$.tmax <- suppressWarnings(as.numeric(d$TMAX))
+  d <- d[is.finite(d$.tmax), , drop = FALSE]
+  lv <- levels(factor(be_data[[trt_col]]))
+  if (length(lv) != 2 || nrow(d) == 0) return(NULL)
+  ref <- lv[1]; tst <- lv[2]
+  vr <- d$.tmax[as.character(d[[trt_col]]) == ref]
+  vt <- d$.tmax[as.character(d[[trt_col]]) == tst]
+  if (length(vr) == 0 || length(vt) == 0) return(NULL)
+  out <- list(
+    reference = ref, test = tst, unit = time_unit,
+    n_ref = length(vr), median_ref = stats::median(vr), min_ref = min(vr), max_ref = max(vr),
+    n_test = length(vt), median_test = stats::median(vt), min_test = min(vt), max_test = max(vt),
+    paired_n = 0L, hl_diff = NA_real_, hl_lo = NA_real_, hl_hi = NA_real_, p_wilcox = NA_real_
+  )
+  if (be_design_model(design) != "parallel" && subj_col %in% names(d)) {
+    mr <- tapply(d$.tmax[as.character(d[[trt_col]]) == ref], as.character(d[[subj_col]][as.character(d[[trt_col]]) == ref]), mean)
+    mt <- tapply(d$.tmax[as.character(d[[trt_col]]) == tst], as.character(d[[subj_col]][as.character(d[[trt_col]]) == tst]), mean)
+    both <- intersect(names(mr), names(mt))
+    if (length(both) >= 2L) {
+      diffs <- as.numeric(mt[both] - mr[both])
+      out$paired_n <- length(diffs)
+      walsh <- outer(diffs, diffs, "+") / 2
+      out$hl_diff <- stats::median(walsh[upper.tri(walsh, diag = TRUE)])
+      wt <- tryCatch(suppressWarnings(stats::wilcox.test(diffs, conf.int = TRUE, conf.level = 0.90, exact = FALSE)),
+                     error = function(e) NULL)
+      if (!is.null(wt)) {
+        out$p_wilcox <- unname(wt$p.value)
+        if (!is.null(wt$conf.int) && all(is.finite(wt$conf.int))) {
+          out$hl_lo <- unname(wt$conf.int[1]); out$hl_hi <- unname(wt$conf.int[2])
+        }
+      }
+    }
+  }
+  out
 }
