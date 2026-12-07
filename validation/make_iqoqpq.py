@@ -67,40 +67,22 @@ for r in d.tables[0].rows:
     if r.cells[0].text == "Date": set_cell(r.cells[1], "December 2026")
 
 set_text(para("Release v"),
-  f"Release v{V} consolidates regulatory, biostatistical, pharmacokinetic, CDISC/ADNCA, reproducibility and controlled-mode "
-  "improvements from a multi-perspective audit of v1.9.1 (covered by AUD2-01 to AUD2-25, plus updated IQ-REL-01, OQ-81 to OQ-83, "
-  "EXP-VR-02, REP-DES-01, MAN-GXP-01, GXP-36, RSA-01, RSA-02, AUD-10 and DOC-05). No URS requirement IDs were added or removed "
-  "(96 requirements, now all 96 covered by automated tests). Standard average bioequivalence and EMA ABEL runs on complete data "
-  "are unchanged; results can differ for FDA RSABE when a subject has both Reference periods but misses Test (now contributing "
-  "D = R1 - R2 to s_WR while leaving I, matching SAS PROC GLM in FDA Appendix G) or when a replicate sequence has zero observations "
-  "(now refused), for the Sequence row of the fixed-effects ANOVA table on unbalanced crossovers (now Type III SS(Sequence | Period, Treatment)), "
-  "for user-entered acceptance limits with more than two decimals at a boundary (rounded half-up to two decimals), for 2x3x3 RSABE planning "
-  "(Reference CV only; 2x2x3 no longer offered for RSABE planning), when a t = 0 sample is excluded in a file with a Dose column "
-  "(profile Dose preserved), for ADNCA datasets where TRTA/TRTSEQA differs from TRTP/TRTSEQP, EVID != 0 or DTYPE = 'COPY', in Metabolite mode "
-  "(CL and V blanked as NA), when a partial-AUC interval contains both measurable values and a higher imputed LLOQ/2 value, and on updated "
-  "bundled examples example_be_parallel.csv, example_be_replicate_2x2x4.csv and example_adnca.csv. Earlier change assessments for v1.9.1 "
-  "and v1.9.0 remain in git history and the app's Version History.")
+  f"Release v{V} adds validation section XO2 (XO2-01 to XO2-05: 4 CRITICAL, 1 SUPPORTIVE), benchmarking 2x2x2 crossover "
+  "bioequivalence against all eight published reference datasets (A to H) of Schutz, Labes & Fuglsang (AAPS J 2014;16:1292-1297, "
+  "doi:10.1208/s12248-014-9661-0). No calculation code changed, so all NCA, bioequivalence and sample-size results are identical "
+  "to v2.0.0. No URS requirement IDs were added or removed (96 requirements, all 96 covered by automated tests). Earlier change "
+  "assessments for v2.0.0, v1.9.1 and v1.9.0 remain in git history and the app's Version History.")
 set_text(para("What changed in v"),
-  f"What changed in v{V}: R/export_record.R (static injection-free reproduce_figure.R reading figure_settings.json; no runtime package "
-  "installation; working-directory preservation; zip '--' guard; dose-normalised, metabolite and unsorted/BLQ single-subject reproduction), "
-  "R/gxp_audit.R, R/gxp_access.R, R/gxp_sign.R, gxp/manage_users.R and www/gxp_activity.js (live server-side analyst RBAC in gxp_guard(), "
-  "atomic BEGIN IMMEDIATE precheck against concurrent double-signing, five-failure lockout on password change, formula-safe trail CSV export, "
-  "snapshotted trail-review head, newest-first exceptions, matching manual-entry SHA-256, throttled activity ping, archive working-directory "
-  "guard), R/be_scaled.R, R/be_analysis.R, R/designs.R, R/mod_path_power.R and R/mod_path_be.R (FDA RSABE ilat/dlat separation and empty-sequence "
-  "refusal; Type III crossover Sequence SS; 2-decimal rounded acceptance limits; EMA ABEL < 12 Reference-subject note; covariate droplevels(); "
-  "2x3x3/2x2x4 RSABE planner alignment and seed preservation; IV infusion BE support; non-parametric Tmax summary and Summary_Statistics sheet), "
-  "R/pipeline.R, R/nca_helpers.R, R/utils.R, R/adnca_import.R, converters/adnca_to_flat.R, R/data_quality.R, R/interlocks.R, R/mod_path_single_nca.R "
-  "and R/mod_path_multi_nca.R (Metabolite mode, Smith et al. 2000 power model, NonCompart >= 0.8.5 steady-state shim, flat-slope guard, orphaned "
-  "R2/LAMZNPT blanking, t = 0 Dose preservation, ADNCA TRTA/EVID/COPY rules, >ULOQ refusal, GDPR PII warnings, profile-level sparse checks, "
-  "single-subject slope reset and trapezoid breakdown), install_and_run.R (--check-only), .rscignore, data/, validation/fixtures/, R/mod_methods.R, "
-  "R/mod_data_guide.R, R/help_system.R, app.R, READMEs, manual, URS and protocol.")
+  f"What changed in v{V}: validation/fixtures/crossover_2x2x2_datasets.csv and validation/fixtures/crossover_2x2x2_reference.csv "
+  "(the eight published 2x2x2 crossover reference datasets and Table I consensus 90% CIs), validation/validation.R (section XO2 "
+  "and EXP-VR-02 version check), R/mod_methods.R (benchmark dataset citations), app.R (APP_VERSION and Version History), READMEs, "
+  "manual, URS, release manifest and protocol.")
 set_text(para("Existing tests touched in v"),
-  f"Existing tests touched in v{V}: IQ-REL-01 checks two-way file-set and SHA-256 equality against validation/release_manifest.csv, OQ-81 to OQ-83 "
-  "check ascending/flat manual slope rejection, 2-point R2adj = NA and lz_overrides JSON persistence, EXP-VR-02 checks APP_VERSION 2.0.0, "
-  "REP-DES-01 checks planner_designs('rsabe') == c('2x3x3', '2x2x4'), MAN-GXP-01 cites validation/renv.lock, GXP-36 uses gxp_utc_today(), "
-  "RSA-01 and RSA-02 check 3-way agreement across 12 estimable replicateBE datasets and refusal of empty-sequence rds30, AUD-10 passes lloq = 0.5 "
-  "for '<0.5' tail entries, and DOC-05 checks NCA_Assistant_User_Manual_v2.0.docx. Twenty-five new automated tests (AUD2-01 to AUD2-25: "
-  "18 CRITICAL, 7 SUPPORTIVE) cover findings F2-01 to F2-25 and bring automated URS coverage to 96/96. No test was removed.")
+  f"Existing tests touched in v{V}: EXP-VR-02 checks APP_VERSION {V}, IQ-REL-01 checks validation/release_manifest.csv for v{V}, "
+  "and DOC-05 checks the updated automated test count (676 automated, 82 manual). Five new automated tests (XO2-01 to XO2-05: "
+  "4 CRITICAL, 1 SUPPORTIVE) verify sequence counts and degrees of freedom, exact 2-decimal agreement with Table I consensus "
+  "(including imbalanced sets C and H), unrounded agreement with Chow & Liu closed-form equations and 10^6x scale invariance, "
+  "mixed-effects agreement and REML boundary clamping when MS(Subject) < MS(Residual), and Type III Sequence F-tests. No test was removed.")
 set_text(para("3. Operational/Performance Qualification"), "3. Operational/Performance Qualification - Automated Tests")
 
 env = table_after(para("1.1 Test Environment"))
@@ -129,6 +111,7 @@ sections = [("DAT", "Data Handling (OQ)"), ("NCA", "NCA (OQ/PQ)"), ("BE", "Bioeq
             ("DSR", "Data and Statistics Review (OQ/PQ)"),
             ("EXM", "Example Datasets (OQ)"), ("HLF", "Half-Life Quality Flags (OQ/PQ)"),
             ("EXC", "Exclusions with a Reason (OQ/PQ)"), ("ARV", "Adversarial Review of the App (OQ/PQ)"),
+            ("XO2", "2x2x2 Crossover Bioequivalence (OQ/PQ)"),
             ("PAR", "Parallel-Group Bioequivalence (OQ/PQ)"), ("COV", "Covariate Adjustment (OQ/PQ)"),
             ("RSA", "FDA Reference-Scaled Bioequivalence (OQ/PQ)"), ("ABL", "EMA Expanding Limits (OQ/PQ)"),
             ("GLD", "BE Run and Record (OQ/PQ)"), ("AUD", "Statistical, Code and Stability Audit v1.9.1 (OQ/PQ)"),

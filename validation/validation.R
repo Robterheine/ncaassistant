@@ -928,8 +928,8 @@ check("EXP-DT-02", "Determinism: summary", { s1<-summarize_pk_params(theoph_resu
       "URS-EXP-01", method="Summary twice", expected="Identical", critical=TRUE)
 check("EXP-VR-01", "APP_VERSION queryable", nchar(APP_VERSION)>0&&APP_VERSION!="unknown",
       "URS-EXP-06", method="APP_VERSION from app.R", expected="Non-empty", critical=TRUE)
-check("EXP-VR-02", "APP_VERSION is 2.0.0", APP_VERSION=="2.0.0",
-      "URS-EXP-06", method="=='2.0.0'", expected="2.0.0", critical=FALSE)
+check("EXP-VR-02", "APP_VERSION is 2.0.1", APP_VERSION=="2.0.1",
+      "URS-EXP-06", method="=='2.0.1'", expected="2.0.1", critical=FALSE)
 check("EXP-VR-03", "Package versions", { v<-sapply(c("NonCompart","PowerTOST","nlme"),function(p)as.character(packageVersion(p))); all(nchar(v)>0) },
       "URS-EXP-06", method="packageVersion", expected="All return strings", critical=TRUE)
 check("EXP-SH-01", "SHA-256 computable", nchar(digest(file="validation/validation.R",algo="sha256"))==64,
@@ -7172,6 +7172,134 @@ check("ARV-18", "Confidence limits and point estimates round halves up, as SAS d
   expected = "125.005 rounds to 125.01 and fails, as in SAS (was 125.00 and a pass); 125.0049 passes; 79.995 rounds to 80.00; the table shows the same rounded values")
 
 end_section("ARV")
+
+# =============================================================================
+# SECTION XO2: 2x2x2 crossover bioequivalence against published reference data
+# =============================================================================
+# The 8 datasets (A-H) of Schutz, Labes & Fuglsang (AAPS J 2014;16:1292-1297,
+# doi:10.1208/s12248-014-9661-0), covering classic published trials (Sauter et
+# al. 1992; Clayton & Leslie 1981), sequence imbalance (C: 4 vs 9; H: 429 vs
+# 288, where Kinetica failed), 10^6x extreme data ranges (D, H), within-subject
+# outliers (E, H), non-Gaussian sine residuals (F, N = 100) and large sample
+# size (G, N = 1,000).
+start_section("XO2")
+
+xo2_dat <- read.csv(file.path("validation", "fixtures", "crossover_2x2x2_datasets.csv"), stringsAsFactors = FALSE)
+xo2_ref <- read.csv(file.path("validation", "fixtures", "crossover_2x2x2_reference.csv"), stringsAsFactors = FALSE)
+xo2_set <- function(id) {
+  x <- xo2_dat[xo2_dat$dataset == id, ]
+  x$Subj <- as.character(x$Subj); x$Per <- as.character(x$Per); x$Seq <- as.character(x$Seq)
+  x$Trt <- factor(x$Trt, levels = c("R", "T")); x$Var <- as.numeric(x$Var); x
+}
+xo2_fits <- setNames(lapply(xo2_ref$dataset, function(id)
+  fit_be_parameter(xo2_set(id), "Var", "2x2x2", model_type = "fixed",
+                   trt_col = "Trt", subj_col = "Subj", per_col = "Per", seq_col = "Seq")),
+  xo2_ref$dataset)
+
+xo2_chow_liu <- function(x) {
+  y <- log(x$Var)
+  subs <- unique(x$Subj)
+  d_tr <- numeric(0); d_rt <- numeric(0)
+  for (s in subs) {
+    idx <- which(x$Subj == s)
+    sq <- x$Seq[idx[1]]
+    yt <- y[idx[x$Trt[idx] == "T"]]; yr <- y[idx[x$Trt[idx] == "R"]]
+    if (sq == "TR") d_tr <- c(d_tr, yt - yr) else d_rt <- c(d_rt, yt - yr)
+  }
+  n_tr <- length(d_tr); n_rt <- length(d_rt); df <- n_tr + n_rt - 2L
+  delta <- (mean(d_tr) + mean(d_rt)) / 2
+  mse <- (0.5 * sum((d_tr - mean(d_tr))^2) + 0.5 * sum((d_rt - mean(d_rt))^2)) / df
+  se <- sqrt((mse / 2) * (1 / n_tr + 1 / n_rt))
+  tc <- stats::qt(0.95, df)
+  list(df = df, mse = mse, pe = 100 * exp(delta),
+       ci_lo = 100 * exp(delta - tc * se), ci_hi = 100 * exp(delta + tc * se))
+}
+
+check("XO2-01", "Datasets A-H match published sequence counts, complete 2-period pairs and degrees of freedom",
+  tryCatch({
+    ok <- nrow(xo2_ref) == 8L
+    for (i in seq_len(nrow(xo2_ref))) {
+      r <- xo2_ref[i, ]; x <- xo2_set(r$dataset); f <- xo2_fits[[r$dataset]]
+      n_tr <- length(unique(x$Subj[x$Seq == "TR"])); n_rt <- length(unique(x$Subj[x$Seq == "RT"]))
+      ok <- ok && n_tr == r$n_tr && n_rt == r$n_rt && nrow(x) == 2L * (n_tr + n_rt) &&
+        f$estimate$dfe == r$df && f$row$N_Test == (n_tr + n_rt) && f$row$N_Ref == (n_tr + n_rt)
+    }
+    ok
+  }, error = function(e) FALSE),
+  "URS-BE-01", critical = TRUE,
+  method = "Sequence sizes, row counts and residual df of A-H against Schutz et al. (2014)",
+  expected = "N(TR)/N(RT) = 9/9, 9/9, 4/9, 9/9, 9/9, 50/50, 500/500, 429/288; df = N_TR + N_RT - 2")
+
+check("XO2-02", "Fixed-effects 90% CI and point estimate match Table I consensus on A-H (and avoid imbalanced-sequence bias)",
+  tryCatch({
+    ok <- TRUE
+    for (i in seq_len(nrow(xo2_ref))) {
+      r <- xo2_ref[i, ]; row <- xo2_fits[[r$dataset]]$row
+      ok <- ok && isTRUE(all.equal(c(row$Point_Est, row$CI_Lower, row$CI_Upper), c(r$pe, r$ci_lo, r$ci_hi)))
+      if (r$dataset %in% c("C", "H")) {
+        ok <- ok && abs(row$Point_Est - r$kinetica_pe) > 5 && abs(row$CI_Upper - r$kinetica_hi) > 10
+      }
+    }
+    ok
+  }, error = function(e) FALSE),
+  "URS-BE-01, URS-BE-03", critical = TRUE,
+  method = "fit_be_parameter(design = '2x2x2', model_type = 'fixed') on A-H against Table I of Schutz et al. (2014)",
+  expected = "Exact 2-decimal match to SAS 9.2, WinNonlin 6.3, EquivTest/PK and R 3.0.2 on all 8 sets, including imbalanced C and H")
+
+check("XO2-03", "Unrounded estimates, 90% CIs and MSE equal Chow & Liu closed-form equations (Eq. 2), and 10^6x scaling is invariant",
+  tryCatch({
+    ok <- TRUE
+    for (id in xo2_ref$dataset) {
+      e <- xo2_fits[[id]]$estimate; cl <- xo2_chow_liu(xo2_set(id))
+      ok <- ok && e$dfe == cl$df &&
+        isTRUE(all.equal(c(e$pe, e$ci_lo, e$ci_hi, e$mse), c(cl$pe, cl$ci_lo, cl$ci_hi, cl$mse), tolerance = 1e-10))
+    }
+    eb <- xo2_fits[["B"]]$estimate; ed <- xo2_fits[["D"]]$estimate
+    ok && isTRUE(all.equal(c(eb$pe, eb$ci_lo, eb$ci_hi, eb$mse), c(ed$pe, ed$ci_lo, ed$ci_hi, ed$mse), tolerance = 1e-10))
+  }, error = function(e) FALSE),
+  "URS-BE-01, URS-BE-03", critical = TRUE,
+  method = "fit_be_parameter() unrounded pe, ci_lo, ci_hi and mse vs matrix-free Chow & Liu Eq. 2 on A-H; Dataset B vs 10^6x-scaled Dataset D",
+  expected = "Agreement within 1e-10 across A-H; Datasets B and D identical within 1e-10")
+
+check("XO2-04", "Mixed-effects model matches fixed-effects whenever MS(Subject) > MS(Residual), including imbalanced C and H",
+  tryCatch({
+    ok <- TRUE
+    for (id in c("A", "B", "C", "D", "F", "H")) {
+      ef <- xo2_fits[[id]]$estimate
+      em <- fit_be_parameter(xo2_set(id), "Var", "2x2x2", model_type = "mixed",
+                             trt_col = "Trt", subj_col = "Subj", per_col = "Per", seq_col = "Seq")$estimate
+      ok <- ok && isTRUE(all.equal(c(em$pe, em$ci_lo, em$ci_hi), c(ef$pe, ef$ci_lo, ef$ci_hi), tolerance = 1e-5))
+    }
+    # Dataset E has a 100x single-period outlier so MS(Subject) < MS(Residual); REML clamps sigma_b^2 -> 0 while keeping the exact point estimate
+    em_e <- fit_be_parameter(xo2_set("E"), "Var", "2x2x2", model_type = "mixed",
+                             trt_col = "Trt", subj_col = "Subj", per_col = "Per", seq_col = "Seq")$estimate
+    ef_e <- xo2_fits[["E"]]$estimate
+    ok && isTRUE(all.equal(em_e$pe, ef_e$pe, tolerance = 1e-6)) && em_e$ci_lo > ef_e$ci_lo && em_e$ci_hi < ef_e$ci_hi
+  }, error = function(e) FALSE),
+  "URS-BE-05", critical = TRUE,
+  method = "fit_be_parameter(model_type = 'mixed') vs 'fixed' on A, B, C, D, F, H (MS_Subj > MS_Resid) and outlier set E (MS_Subj < MS_Resid)",
+  expected = "PE and 90% CI match fixed-effects within 1e-5 on A, B, C, D, F and H; on E, PE matches and REML clamps sigma_b^2 at 0")
+
+check("XO2-05", "Type III Sequence F-test against MS(Subject within Sequence) matches between-subject sum regression on balanced and imbalanced sets",
+  tryCatch({
+    ok <- TRUE
+    for (id in c("A", "C", "H")) {
+      x <- xo2_set(id); av <- xo2_fits[[id]]$anova
+      s_df <- do.call(rbind, lapply(unique(x$Subj), function(s) {
+        ix <- which(x$Subj == s)
+        data.frame(Seq = x$Seq[ix[1]], y_sum = sum(log(x$Var[ix])), stringsAsFactors = FALSE)
+      }))
+      ref_av <- stats::anova(stats::lm(y_sum ~ factor(Seq), data = s_df))
+      ok <- ok && isTRUE(all.equal(c(av["Seq", "Sum of Sq"], av["Seq", "F value"], av["Seq", "Pr(>F)"]),
+                                   c(ref_av[1, "Sum Sq"] / 2, ref_av[1, "F value"], ref_av[1, "Pr(>F)"]), tolerance = 1e-10))
+    }
+    ok
+  }, error = function(e) FALSE),
+  "URS-BE-01", critical = FALSE,
+  method = "ANOVA Sequence row of fit_be_parameter() vs between-subject sum regression lm((ln Y1 + ln Y2) ~ Sequence) on A, C and H",
+  expected = "Type III Sequence SS, F-statistic and p-value agree within 1e-10 on balanced (A) and imbalanced (C, H) crossovers")
+
+end_section("XO2")
 
 # =============================================================================
 # SECTION PAR: Parallel-group bioequivalence against published reference data

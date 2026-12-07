@@ -1,5 +1,5 @@
 # ============================================================================
-# Non-Compartmental Analysis Assistant v2.0.0
+# Non-Compartmental Analysis Assistant v2.0.1
 # ============================================================================
 # Radboud Applied Pharmacometrics, Radboudumc, Nijmegen
 # Designed by Rob ter Heine
@@ -21,7 +21,7 @@
 #   6. Bioequivalence Testing
 # ============================================================================
 
-APP_VERSION <- "2.0.0"
+APP_VERSION <- "2.0.1"
 APP_NAME    <- "Non-Compartmental Analysis Assistant"
 
 # Mirror APP_VERSION into the global environment. When RStudio runs a single-file
@@ -929,8 +929,25 @@ server <- function(input, output, session) {
           
           tags$div(
             class = "border-start border-3 border-primary ps-3 mb-3",
-            tags$h6(class = "fw-bold mb-1", "v2.0.0",
+            tags$h6(class = "fw-bold mb-1", "v2.0.1",
                     tags$span(class = "badge bg-primary ms-2", "current")),
+            tags$p(class = "text-muted mb-1", "December 2026"),
+            tags$p(class = "mb-1", tags$strong("Results do not change from v2.0.0.")),
+            tags$ul(class = "mb-0",
+              tags$li(tags$strong("New validation benchmarks: "),
+                      paste0("added section XO2 comparing 2\u00D72\u00D72 crossover bioequivalence against the eight ",
+                             "published reference datasets (A to H) of Sch\u00FCtz, Labes & Fuglsang (The AAPS Journal, ",
+                             "2014;16:1292-1297), covering sequence imbalance (4 vs 9 and 429 vs 288), 10^6\u00D7 data ",
+                             "ranges, within-subject outliers, non-Gaussian residuals and N = 1,000 subjects")),
+              tags$li(paste0("Validation: 676 automated and 82 manual tests (was 671 and 82), completing published ",
+                             "multi-software benchmark coverage across 2\u00D72\u00D72 crossover (8 sets), parallel-group ",
+                             "(11 sets) and replicate (30 sets) designs"))
+            )
+          ),
+
+          tags$div(
+            class = "border-start border-3 border-secondary ps-3 mb-3",
+            tags$h6(class = "fw-bold mb-1", "v2.0.0"),
             tags$p(class = "text-muted mb-1", "December 2026"),
             tags$p(class = "mb-1", tags$strong("Results can differ from v1.9.1"),
                    paste0(" for FDA RSABE when a subject has both Reference periods but misses Test (that subject now ",
