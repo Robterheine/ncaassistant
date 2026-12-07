@@ -1,6 +1,6 @@
 # NCA Assistant — Validation Package
 
-This folder contains the validation package for NCA Assistant v2.0.0. It follows a risk-based approach consistent with ICH Q9 and GAMP 5 Category 5 principles for custom software used in a regulated pharmaceutical environment.
+This folder contains the validation package for NCA Assistant v2.0.1. It follows a risk-based approach consistent with ICH Q9 and GAMP 5 Category 5 principles for custom software used in a regulated pharmaceutical environment.
 
 ---
 
@@ -12,7 +12,7 @@ This folder contains the validation package for NCA Assistant v2.0.0. It follows
 | `make_iqoqpq.py` | Regenerates the test tables, traceability matrix and counts of the IQ/OQ/PQ protocol from `validation_results.csv` (needs python-docx) |
 | `NCA_Assistant_URS.docx` | User Requirement Specification, 96 requirements across 9 categories, with a hazard-based FMEA |
 | `NCA_Assistant_IQOQPQ.docx` | IQ/OQ/PQ protocol, approval before execution, a checklist for adopting organisations, every test listed individually with method, expected result, URS cross-reference, and criticality, and a template for the user's own PQ |
-| `fixtures/` | Committed test data (crossover, replicate and ADNCA-shaped files, plus reference values from `replicateBE`, the published parallel-group datasets, and reference values for covariate adjustment and RSABE from independent Python implementations) and the deterministic scripts that generate them |
+| `fixtures/` | Committed test data (crossover, replicate and ADNCA-shaped files, plus reference values from `replicateBE`, the published 2×2×2 crossover and parallel-group reference datasets, and reference values for covariate adjustment and RSABE from independent Python implementations) and the deterministic scripts that generate them |
 | `make_release_files.R` | Writes `renv.lock` and `release_manifest.csv` when a release is tagged |
 | `renv.lock` | The package versions the release was validated with. `renv::restore(lockfile = "validation/renv.lock")` rebuilds that library. It sits here rather than in the project root, where rsconnect would pick it up when deploying |
 | `release_manifest.csv` | SHA-256 of every file the app runs on (`app.R`, `R/`, `converters/`, `cdisc/`, `www/`, `gxp/`), with the app version. Checks IQ-REL-01 and IQ-REL-02 compare an installation with this file and with `renv.lock` |
@@ -60,7 +60,7 @@ The interface packages the app loads (shiny, bslib, shinyWidgets, DT, plotly, gg
 - `converters/adnca_to_flat.R` - the standalone ADNCA converter (section CONV);
 - `cdisc/ct_release.dcf` and `cdisc/pk_parameter_terms.csv` - the pinned CDISC release the parameter codes come from (checks EXP-CD-01..03 and REC-09);
 - `data/example_theoph.csv`, `data/example_be_crossover.csv` and `data/example_blq.csv` - example datasets used by the NCA, record and BLQ checks;
-- **`validation/fixtures/`** - required. Crossover, replicate and ADNCA-shaped test data, plus `replicateBE_reference.csv` with the committed `replicateBE::method.A` values, and `parallel_be_datasets.csv` and `parallel_be_reference.csv` with the 11 parallel-group datasets and the 90% confidence intervals published by Fuglsang et al. (doi:10.1208/s12248-014-9704-6). For covariates and RSABE: `cov_parallel_data.csv` and `cov_parallel_reference.csv` (Python statsmodels, made by `make_covariate_reference.py`), `rsabe_datasets.csv` (per-administration Cmax of replicateBE data sets, made by `make_rsabe_fixture.R`), `rsabe_reference.csv` (an independent numpy/scipy computation of Appendix G, made by `make_rsabe_reference.py`) and `rsabe_independent.R` (a second, matrix-based implementation in R). `make_example_datasets.R` generates the two example files of v1.8.0 in `data/` from fixed seeds. These files are read at the top level of the script, so a missing fixture stops the run with `cannot open file ...` rather than failing a single test: without the folder the run aborts partway and produces no results file.
+- **`validation/fixtures/`** - required. Crossover, replicate and ADNCA-shaped test data, plus `replicateBE_reference.csv` with the committed `replicateBE::method.A` values, `crossover_2x2x2_datasets.csv` and `crossover_2x2x2_reference.csv` with the 8 published 2×2×2 crossover datasets and consensus 90% confidence intervals of Schütz, Labes & Fuglsang (doi:10.1208/s12248-014-9661-0), and `parallel_be_datasets.csv` and `parallel_be_reference.csv` with the 11 parallel-group datasets and the 90% confidence intervals published by Fuglsang et al. (doi:10.1208/s12248-014-9704-6). For covariates and RSABE: `cov_parallel_data.csv` and `cov_parallel_reference.csv` (Python statsmodels, made by `make_covariate_reference.py`), `rsabe_datasets.csv` (per-administration Cmax of replicateBE data sets, made by `make_rsabe_fixture.R`), `rsabe_reference.csv` (an independent numpy/scipy computation of Appendix G, made by `make_rsabe_reference.py`) and `rsabe_independent.R` (a second, matrix-based implementation in R). `make_example_datasets.R` generates the two example files of v1.8.0 in `data/` from fixed seeds. These files are read at the top level of the script, so a missing fixture stops the run with `cannot open file ...` rather than failing a single test: without the folder the run aborts partway and produces no results file.
 
 Test data for crossover and replicate designs live in `validation/fixtures/`, not in `data/`. `make_fixtures.R` (crossover and replicate designs) and `make_adnca_fixtures.R` (ADNCA-shaped data) generate them deterministically, and `make_reference_values.R` records the matching `replicateBE::method.A` results; the generators and their outputs are both committed, so the suite runs without regenerating anything.
 
@@ -72,7 +72,7 @@ On completion the script prints a results summary to the console and writes `val
 
 ## What the Script Tests
 
-The script runs **671 automated tests** in thirty-five sections, each mapped to a URS requirement:
+The script runs **676 automated tests** in thirty-six sections, each mapped to a URS requirement:
 
 | Section | Code | Tests | Tests cover |
 |---------|------|------:|-------------|
@@ -103,6 +103,7 @@ The script runs **671 automated tests** in thirty-five sections, each mapped to 
 | Half-life quality flags | HLF | 6 | The span ratio and the rule limits at their boundaries; flags blank where the half-life is blanked, off at steady state for extrapolation, back-extrapolation for IV bolus only; rules switched off, changed, recorded and reproduced; manual fits flagged; flags counted in summaries and bioequivalence, excluding nothing; flags in words |
 | Exclusions with a reason | EXC | 11 | An excluded sample equals deleting it from the file under every BLQ rule; matching by profile and time; an exclusion that no longer matches is reported; a profile exclusion keeps its NCA and leaves summaries and bioequivalence; records hold and reproduce the register; IV bolus, trough and partial AUC edge cases; ICH M13A checks on the data before exclusions; the sensitivity analysis; adding and restoring in the app; audit entries first; schema 1.3.0 settings still read |
 | Adversarial review of the app | ARV | 18 | One test per finding that held up, each built from the failing case: a Dose column per kg (converted with the weight column, the Dose panel, a reproducing record), Cτ within a trough window, AUCτ extrapolated past the last sample, a 2×2 subject without both treatments in Method B, a pre-dose sample at a negative time, loading the exclusion register again with its timing, errors that stay on screen, and the stress test (a study with no residual degrees of freedom, infinite or negative values in the BE data, infinite concentrations, one column mapped to two roles, single-sequence RSABE, a missing acceptance limit), ANL01FL in lower case, the run warnings in the record, and halves rounded up as in SAS |
+| 2×2×2 crossover bioequivalence | XO2 | 5 | The 8 published datasets (`A`–`H`) of Schütz, Labes & Fuglsang (AAPS J 2014): sequence counts and df, the fixed-effects 90% CI and point estimate against Table I consensus (including imbalanced sets `C` and `H`), unrounded agreement with Chow & Liu closed-form equations and $10^6\times$ scale invariance, mixed-effects agreement and REML boundary clamping on `E`, and Type III `Sequence` F-tests |
 | Parallel-group bioequivalence | PAR | 5 | The 11 published datasets of Fuglsang et al. (AAPS J 2015): group sizes, the pooled-variance 90% CI and point estimate against the paper's consensus (Table II), the app's supplementary Welch CI against Table I, the Welch note appearing exactly where the two verdicts differ, and the Welch interval at the chosen confidence level and absent for crossovers |
 | Covariate adjustment | COV | 16 | The parallel-group model with baseline covariates against Python statsmodels and matrix algebra, invariance to centering, rescaling, row order and level order, no change without covariates, every stop rule, the coefficient table, a seeded type I error and precision simulation, the group balance, the record, the audit event and the planner offer |
 | FDA reference-scaled bioequivalence | RSA | 16 | Appendix G of the FDA guidance against two independent implementations (Python and R) on 12 estimable replicateBE data sets plus refusal of empty-sequence rds30, consistency with `PowerTOST::power.RSABE`, the switch at 0.294 and the point-estimate limits, complete cases, refused input, the assessment wrapper, the explanation lines, notes, record and audit, module wiring, the fixes of the code review and the interface audit, the point estimate rounded to two decimals at both edges, and the note on the model below the switch |
@@ -136,8 +137,8 @@ Visualisation tests (URS-VIZ) are classified SUPPORTIVE because graphical output
 A passing run produces:
 
 ```
-Total: 753 (auto: 671, manual: 82)
-  PASS: 671 | FAIL: 0 | ERROR: 0 | SKIP: 82
+Total: 758 (auto: 676, manual: 82)
+  PASS: 676 | FAIL: 0 | ERROR: 0 | SKIP: 82
 
 ALL CRITICAL TESTS PASSED
 
@@ -146,7 +147,7 @@ URS: 96/96 covered (96 by automated tests)
 Results: validation/validation_results.csv
 ```
 
-Of the 671 automated tests, 485 are CRITICAL and 186 SUPPORTIVE. The coverage line separates requirements covered by automated tests from those covered by manual tests only; the latter are met only once the manual tests have been carried out and recorded.
+Of the 676 automated tests, 489 are CRITICAL and 187 SUPPORTIVE. The coverage line separates requirements covered by automated tests from those covered by manual tests only; the latter are met only once the manual tests have been carried out and recorded.
 
 IQ-REL-01 and IQ-REL-02 pass only on an unchanged release: after any edit to a file listed in the manifest, IQ-REL-01 fails until `make_release_files.R` is run again for a new release. When IQ-REL-02 fails, its Detail column names each package whose version differs from `renv.lock`.
 

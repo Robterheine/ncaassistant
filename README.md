@@ -1,6 +1,6 @@
 # NCA Assistant
 
-**Version 2.0.0** | Designed by Rob ter Heine
+**Version 2.0.1** | Designed by Rob ter Heine
 
 A free, open-source Shiny application for non-compartmental pharmacokinetic analysis (NCA), bioequivalence testing, study planning and figures. It is written for people who run such an analysis now and then rather than daily: parameters carry plain-language names, the app says what it did and what it refused to do, and any analysis can be exported as a package that re-runs itself. Built by the [Radboud Applied Pharmacometrics](https://www.radboudumc.nl/en/research/research-groups/radboud-applied-pharmacometrics) research group at Radboudumc, Nijmegen, The Netherlands.
 
@@ -147,7 +147,7 @@ The validation package in [`validation/`](validation/) follows a risk-based appr
 Rscript validation/validation.R
 ```
 
-This executes 671 automated tests (plus 82 manual tests defined for a running app) and writes a results CSV with per-section results and URS traceability, and an environment file with the R and package versions and the SHA-256 of every tested file. Each release also ships a manifest of file hashes and a package lockfile (`validation/release_manifest.csv`, `validation/renv.lock`), which the installation checks compare against.
+This executes 676 automated tests (plus 82 manual tests defined for a running app) and writes a results CSV with per-section results and URS traceability, and an environment file with the R and package versions and the SHA-256 of every tested file. Each release also ships a manifest of file hashes and a package lockfile (`validation/release_manifest.csv`, `validation/renv.lock`), which the installation checks compare against.
 
 **Validation deliverables:**
 
@@ -155,7 +155,7 @@ This executes 671 automated tests (plus 82 manual tests defined for a running ap
 - **IQ/OQ/PQ Protocol** ([`validation/NCA_Assistant_IQOQPQ.docx`](validation/NCA_Assistant_IQOQPQ.docx)): approval before execution, a checklist for adopting organisations, every automated and manual test listed individually with method, expected result, URS cross-reference and criticality, and a template for the user's own PQ
 - **Consolidated test script** ([`validation/validation.R`](validation/validation.R)): automated tests and manual test definitions, covering IQ, data handling, NCA accuracy, bioequivalence, power/sample size, export/reproducibility, usability, visualization (URS-VIZ) and controlled mode (URS-GXP)
 
-NCA accuracy is checked against analytical ground truth (mono-exponential IV bolus) and R's built-in Theoph and Indometh datasets; bioequivalence results against `replicateBE` (30 reference data sets) and sample sizes against PowerTOST; every Analysis Record type is checked to reproduce. Every test is CRITICAL (a failure blocks qualification) or SUPPORTIVE (a failure needs a risk assessment). The visualization tests are SUPPORTIVE, because a figure does not change NCA parameters or conclusions.
+NCA accuracy is checked against analytical ground truth (mono-exponential IV bolus) and R's built-in Theoph and Indometh datasets; bioequivalence results against the published 2×2×2 crossover datasets of Schütz, Labes & Fuglsang (2014, 8 reference data sets), the published parallel-group datasets of Fuglsang, Schütz & Labes (2015, 11 reference data sets) and `replicateBE` (30 reference data sets), and sample sizes against PowerTOST; every Analysis Record type is checked to reproduce. Every test is CRITICAL (a failure blocks qualification) or SUPPORTIVE (a failure needs a risk assessment). The visualization tests are SUPPORTIVE, because a figure does not change NCA parameters or conclusions.
 
 See [`validation/README.md`](validation/README.md) for detailed instructions on running the validation and adapting it for your organisation.
 
@@ -163,6 +163,7 @@ See [`validation/README.md`](validation/README.md) for detailed instructions on 
 
 ## Version History
 
+- **v2.0.1** (December 2026): Adds validation section `XO2` (5 tests) benchmarking 2×2×2 crossover bioequivalence against all eight published reference datasets (`A` to `H`) of Schütz, Labes & Fuglsang (*The AAPS Journal* 2014;16:1292-1297, `doi:10.1208/s12248-014-9661-0`), covering sequence imbalance (`4 vs 9` and `429 vs 288`), $10^6\times$ data ranges, within-subject outliers, non-Gaussian residuals and $N = 1{,}000$ subjects. Results are unchanged from v2.0.0; validation grows from 671 to 676 automated tests (with 82 manual tests).
 - **v2.0.0** (December 2026): Consolidated regulatory, biostatistical, pharmacokinetic and security release. Aligns FDA RSABE contrasts with Appendix G SAS `PROC GLM` (`ilat` vs `dlat` separation and refusal of empty replicate sequences), restricts RSABE planning to `2x3x3` (Reference CV only) and `2x2x4`, reports Type III `SS(Sequence | Period, Treatment)` on unbalanced crossovers, adds Metabolite mode, Smith et al. (2000) power-model dose proportionality, IV infusion bioequivalence, non-parametric `Tmax` summaries, single-subject slope reset and step-by-step trapezoid tables, GDPR PII and ICH M10 `>ULOQ` checks, static injection-free Figure Record scripts, and server-side RBAC, atomic signature prechecks and formula-safe trail exports in controlled mode. Validation grows from 646 to 671 automated tests (with 82 manual tests), covering all 96 URS requirements by automated checks.
 - **v1.9.1** (November 2026): Fixes from a statistical, code and stability audit. Single-subject NCA fills in per-profile doses on initial load and dataset replacement, and keeps BLQ-imputed zeros out of manual half-life fits and their Analysis Records. Bioequivalence Excel exports with exclusions preserve the `Without_Exclusions` sheet, parallel-group Welch sensitivity notes apply exclusions, widened limits, point-estimate rules and SAS-style rounding, pre-exclusion ICH M13A checks run on unexcluded rows only, and fixed-effects replicate tables count subjects with at least two observations per treatment. Figure Records reproduce custom plot settings and non-syntactic column names, excluded profiles are left out of batch and summary plots, and controlled mode fails closed on database errors, counts failed review signatures towards the five-failure lockout across sessions, previews Figure Record summaries and honours half-hour work windows. Validation grows from 629 to 646 automated tests (with 82 manual tests).
 - **v1.9.0** (October 2026): Bioequivalence Analysis Records recompute the confidence intervals and the verdict from the shipped bioequivalence code, and bioequivalence runs stop with a plain-language message when the selected design does not fit the data.
@@ -180,7 +181,7 @@ If NCA Assistant helped with your work, please cite the article that describes i
 
 To cite the software itself, for example the exact version you ran, use:
 
-> ter Heine R. NCA Assistant (v2.0.0). Radboud Applied Pharmacometrics, Radboudumc, Nijmegen, The Netherlands. https://github.com/Robterheine/NCAassistant
+> ter Heine R. NCA Assistant (v2.0.1). Radboud Applied Pharmacometrics, Radboudumc, Nijmegen, The Netherlands. https://github.com/Robterheine/NCAassistant
 
 > Kim H, Han S, Cho YS, Yoon SK, Bae KS. Development of R packages: 'NonCompart' and 'ncar' for noncompartmental analysis (NCA). *Transl Clin Pharmacol*. 2018;26(1):10-15.
 
