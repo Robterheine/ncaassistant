@@ -1,6 +1,6 @@
 # NCA Assistant — Validation Package
 
-This folder contains the validation package for NCA Assistant v2.0.1. It follows a risk-based approach consistent with ICH Q9 and GAMP 5 Category 5 principles for custom software used in a regulated pharmaceutical environment.
+This folder contains the validation package for NCA Assistant v2.1.0. It follows a risk-based approach consistent with ICH Q9 and GAMP 5 Category 5 principles for custom software used in a regulated pharmaceutical environment.
 
 ---
 
@@ -72,7 +72,7 @@ On completion the script prints a results summary to the console and writes `val
 
 ## What the Script Tests
 
-The script runs **676 automated tests** in thirty-six sections, each mapped to a URS requirement:
+The script runs **690 automated tests** in thirty-seven sections, each mapped to a URS requirement:
 
 | Section | Code | Tests | Tests cover |
 |---------|------|------:|-------------|
@@ -111,6 +111,7 @@ The script runs **676 automated tests** in thirty-six sections, each mapped to a
 | BE run and record | GLD | 33 | The nine bioequivalence runs of v1.8.0 against their stored results; a real Analysis Record for each of them, reproduced in a separate R process (MATCH); a changed reference value, setting, Reference treatment or code file (DIFFERENT); a change below the table's rounding (CLOSE); the comparison rules and the settings read back from the record; and the refusal of a design that does not fit the data, with a survey of every bundled dataset |
 | Statistical, code and stability audit v1.9.1 | AUD | 17 | One regression test per finding (F-01 to F-17): single-subject dose auto-fill and BLQ override reproduction, BE Excel sheet targets, parallel Welch sensitivity notes, Figure Record aesthetics and settings, controlled-mode fail-closed login and cross-session signature lockout, incomplete-subject counting and wording, exclusion modal defaults, excluded profiles in plots, replicate CV table with excluded zeros, pre-exclusion M13A checks, Figure Record summary preview, worksheet sanitization and zip error propagation, boundary PE text and round-half-up CIs, bundle cleanup and half-hour work hours, zero-area MRT guard and adaptive power curve grid, and Data Guide exclusion guidance |
 | Multi-perspective audit v2.0.0 | AUD2 | 25 | Security, GxP, statistical, pharmacokinetic and pedagogical tests (F2-01 to F2-25): injection-free Figure Record script, safe reproduction runner, dose-normalised and metabolite records, live analyst RBAC, atomic SQLite signature precheck, password-change lockout, formula-safe trail CSV and trail-review snapshot, manual-entry SHA-256 lineage, manage_users.R directory safety, RSABE ilat/dlat separation, Type III crossover Sequence SS, 2-decimal rounded acceptance limits, 2x3x3 RSABE planner CV, metabolite mode, Smith power model, BE IV infusion and Tmax non-parametric summary, single-subject slope reset and trapezoid table, ULOQ/PII/profile-sparse checks, ADNCA TRTA/EVID/COPY rules, and automated plot checks covering URS-BE-06, URS-BE-08 and URS-PWR-04 |
+| Review of v2.0.1 | AUD3 | 14 | One or more tests per finding, each built from the failing case and failing on v2.0.1: a crossover without Period and parallel groups with shared subject numbers refused, blank Period and Sequence cells, unequal doses, sequence labels that do not fit, dose proportionality against the within-subject estimate, record files with reserved names, exclusions in a single-subject record, the figure caption, reading 10,000 audit entries, AUCτ under three BLQ rules against a hand calculation, and the statements added to the Statistical Methods page |
 | Text matches the code | DOC | 7 | The scope statement in every copy, the constants, limits and references on the Statistical Methods page, no em dashes, help and Data Guide against the approach selector, the requirement IDs of the URS document against the list behind the coverage line, the BLQ rule texts and the zero segment against the pipeline, and the counts in the READMEs, the version history, the protocol, the URS and the manual against this run |
 
 In addition, **82 manual tests** are defined in the script (Section MAN). These require a running app instance and cover interactive features such as file upload (flat and CDISC ADNCA), column mapping, interlock messages, the half-life review and minimum-R² note, choosing the Reference treatment, the replicate variability table, planning with both CVs, CDISC parameter codes, partial AUC intervals in the batch and bioequivalence paths (including an invalid interval, a suppressed metric and the shaded figure), the Complete Analysis Record download and its reproduction check, the Visualize Figure Record, loading and downloading an example, exclusions in the app (including download and loading back), the half-life rules dialog and a Dose column per kg. They are included in the script for traceability but are marked SKIP in automated runs. The 13 MAN-GXP tests cover controlled mode: nothing runs before sign-in, the first sign-in, the header, the inactivity warning, the password change, sign-out, open mode unchanged, every path's audit entries, fail-closed behaviour, the Records page and signing dialog, the inspector account, the Audit trail page and restoring an archive on a clean machine. They need a test server set up as described in the user manual's appendix on controlled installations, not a laptop.
@@ -137,8 +138,8 @@ Visualisation tests (URS-VIZ) are classified SUPPORTIVE because graphical output
 A passing run produces:
 
 ```
-Total: 758 (auto: 676, manual: 82)
-  PASS: 676 | FAIL: 0 | ERROR: 0 | SKIP: 82
+Total: 772 (auto: 690, manual: 82)
+  PASS: 690 | FAIL: 0 | ERROR: 0 | SKIP: 82
 
 ALL CRITICAL TESTS PASSED
 
@@ -147,7 +148,7 @@ URS: 96/96 covered (96 by automated tests)
 Results: validation/validation_results.csv
 ```
 
-Of the 676 automated tests, 489 are CRITICAL and 187 SUPPORTIVE. The coverage line separates requirements covered by automated tests from those covered by manual tests only; the latter are met only once the manual tests have been carried out and recorded.
+Of the 690 automated tests, 500 are CRITICAL and 190 SUPPORTIVE. The coverage line separates requirements covered by automated tests from those covered by manual tests only; the latter are met only once the manual tests have been carried out and recorded.
 
 IQ-REL-01 and IQ-REL-02 pass only on an unchanged release: after any edit to a file listed in the manifest, IQ-REL-01 fails until `make_release_files.R` is run again for a new release. When IQ-REL-02 fails, its Detail column names each package whose version differs from `renv.lock`.
 

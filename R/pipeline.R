@@ -1095,7 +1095,8 @@ run_single_nca <- function(time, conc, settings, time_used = NULL, is_blq = NULL
   if (low) r[lamz_dependent_cols(names(r), settings$is_steady_state)] <- NA
   if (bad_diag) r[intersect(c("R2", "R2ADJ", "CORRXY", "LAMZNPT", "LAMZLL", "LAMZUL"), names(r))] <- NA
   if (ss) {
-    r <- steady_state_parameters(r, t_all, c_all, tau, lamz_rejected = low, window = ctau_window(settings, tau))
+    r <- steady_state_parameters(r, t_all, c_all, tau, lamz_rejected = low, window = ctau_window(settings, tau),
+                                 down = down)
     for (msg in steady_state_tau_notes(r[["CTAU_SS"]], r[["CTAU_TIME"]], r[["AUCTAU_PCTEXT"]], "this profile",
                                        tau, ctau_window(settings, tau))) warning(msg)
     note <- steady_state_predose_note(list(t_all), list(c_all), "this profile", adm)
@@ -1194,6 +1195,10 @@ ctau_window <- function(settings, tau) {
 #' AUCTAU is NonCompart's partial AUC from 0 to tau (interpolated within the
 #' samples, extrapolated with lambda-z beyond the last one). It is missing when
 #' that extrapolation would need a lambda-z fit rejected by the R2 rule.
+#' Samples after the last measurable concentration that a BLQ rule set to 0 do
+#' not count in AUCTAU: between Tlast and tau the area is extrapolated with
+#' lambda-z, as when those samples are missing. With the zeros the curve would
+#' fall to 0 and rise again to the concentration predicted at tau.
 #' CAVG = AUCTAU / tau; CMIN_SS is the lowest observed concentration within
 #' 0-tau; fluctuation = (Cmax - Cmin) / Cavg x 100; swing = (Cmax - Cmin) / Cmin,
 #' with Cmax the highest observed concentration within 0-tau (a sample after
@@ -1204,9 +1209,17 @@ ctau_window <- function(settings, tau) {
 #' interpolated), with its time in CTAU_TIME. AUCTAU_PCTEXT is the part of
 #' AUCTAU extrapolated with lambda-z past the last sample, in %.
 #' @param r Named NCA result (sNCA output, or one row of tblNCA as a list)
-steady_state_parameters <- function(r, time, conc, tau, lamz_rejected = FALSE, window = 0) {
+#' @param down NonCompart's trapezoidal method, "Linear" or "Log"
+steady_state_parameters <- function(r, time, conc, tau, lamz_rejected = FALSE, window = 0, down = "Linear") {
   get <- function(n) if (n %in% names(r)) suppressWarnings(as.numeric(r[[n]])) else NA_real_
   auctau <- get("AUCTAU"); auclst <- get("AUCLST"); tlst <- get("TLST")
+  after <- !is.na(time) & !is.na(conc) & !is.na(tlst) & time > tlst
+  if (any(after) && tau > tlst + 1e-9 && !is.na(auclst) && auclst > 0) {
+    k <- which(!is.na(time) & !is.na(conc) & time <= tlst); k <- k[order(time[k])]
+    auctau <- if (is.na(get("LAMZ"))) NA_real_ else
+      auclst + NonCompart::IntAUC(time[k], conc[k], tlst, tau,
+                                   c(TLST = tlst, LAMZ = get("LAMZ"), b0 = get("b0")), down = down)
+  }
   if (isTRUE(lamz_rejected) && !is.na(tlst) && tau > tlst + 1e-9) auctau <- NA_real_
   ok <- !is.na(time) & !is.na(conc) & time <= tau + 1e-9
   cmin  <- if (any(ok)) min(conc[ok]) else NA_real_
@@ -1758,7 +1771,8 @@ run_nca <- function(data, col_map, settings, lz_overrides = NULL) {
         rows <- data_all[[nca_key]] == result[[1]][i]
         rr <- steady_state_parameters(as.list(result[i, , drop = FALSE]),
                                       data_all[[col_map$time]][rows], data_all[[col_map$conc]][rows], tau,
-                                      lamz_rejected = low[i], window = ctau_window(settings, tau))
+                                      lamz_rejected = low[i], window = ctau_window(settings, tau),
+                                      down = down_method)
         for (n in names(rr)) result[[n]][i] <- rr[[n]]
       }
       for (msg in steady_state_tau_notes(result$CTAU_SS, result$CTAU_TIME, result$AUCTAU_PCTEXT, lab_ss,
@@ -1874,10 +1888,27 @@ design_identity_issues <- function(data, col_map) {
         message = paste(length(multi), "subject ID(s) received more than one treatment in the same period"),
         detail = paste0("Subjects: ", shown(multi), "."), action = fix)
   }
+  # A blank cell in a column that is otherwise filled would become a period,
+  # sequence or treatment of its own
+  for (k in c("treatment", "period", "sequence")) {
+    if (!has(col_map[[k]])) next
+    v <- trimws(as.character(data[[col_map[[k]]]]))
+    blank <- (is.na(v) | !nzchar(v)) & !is.na(ids) & nzchar(ids)
+    if (!any(blank) || all(is.na(v) | !nzchar(v))) next
+    out[[length(out) + 1]] <- list(
+      message = paste0(sum(blank), " row(s) have a blank ", k, " (column '", col_map[[k]], "')"),
+      detail = paste0("Samples: ", shown(paste0("subject ", ids[blank], if (has(col_map$time))
+        paste0(" at time ", data[[col_map$time]][blank]))), "."),
+      action = paste0("Fill in the ", k, " for these rows in the file, then upload it again."))
+  }
   out
 }
 
 #' Detect study design from data structure
+#'
+#' Blank cells are not counted as a level. A file without a Period column in
+#' which a subject has more than one treatment is a crossover with a missing
+#' column, not a parallel-group study.
 #' @param data Data frame with mapped columns
 #' @param col_map Named list of column mappings
 #' @return List with design type, number of periods, sequences, etc.
@@ -1889,17 +1920,23 @@ detect_study_design <- function(data, col_map) {
     n_sequences = 1,
     n_treatments = 1,
     is_crossover = FALSE,
-    is_steady_state = FALSE
+    is_steady_state = FALSE,
+    several_treatments_per_subject = FALSE
   )
-  
+  filled <- function(v) { v <- trimws(as.character(v)); ifelse(is.na(v) | !nzchar(v), NA, v) }
+  n_levels <- function(v) max(1L, length(unique(stats::na.omit(filled(v)))))
+
   if (!is.null(col_map$period) && col_map$period %in% names(data)) {
-    design$n_periods <- length(unique(data[[col_map$period]]))
+    design$n_periods <- n_levels(data[[col_map$period]])
   }
   if (!is.null(col_map$sequence) && col_map$sequence %in% names(data)) {
-    design$n_sequences <- length(unique(data[[col_map$sequence]]))
+    design$n_sequences <- n_levels(data[[col_map$sequence]])
   }
   if (!is.null(col_map$treatment) && col_map$treatment %in% names(data)) {
-    design$n_treatments <- length(unique(data[[col_map$treatment]]))
+    design$n_treatments <- n_levels(data[[col_map$treatment]])
+    design$several_treatments_per_subject <-
+      any(tapply(filled(data[[col_map$treatment]]), as.character(data[[col_map$subject]]),
+                 function(v) length(unique(v[!is.na(v)]))) > 1)
   }
   
   # Crossover detection: >1 period or >1 sequence
@@ -1909,6 +1946,9 @@ detect_study_design <- function(data, col_map) {
     design$type <- paste0(design$n_treatments, "x",
                           design$n_sequences, "x",
                           design$n_periods)
+  } else if (design$several_treatments_per_subject) {
+    design$is_crossover <- TRUE
+    design$type <- "crossover_no_period"
   } else if (design$n_treatments > 1) {
     design$type <- "parallel"
   } else {

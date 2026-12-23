@@ -928,8 +928,8 @@ check("EXP-DT-02", "Determinism: summary", { s1<-summarize_pk_params(theoph_resu
       "URS-EXP-01", method="Summary twice", expected="Identical", critical=TRUE)
 check("EXP-VR-01", "APP_VERSION queryable", nchar(APP_VERSION)>0&&APP_VERSION!="unknown",
       "URS-EXP-06", method="APP_VERSION from app.R", expected="Non-empty", critical=TRUE)
-check("EXP-VR-02", "APP_VERSION is 2.0.1", APP_VERSION=="2.0.1",
-      "URS-EXP-06", method="=='2.0.1'", expected="2.0.1", critical=FALSE)
+check("EXP-VR-02", "APP_VERSION is 2.1.0", APP_VERSION=="2.1.0",
+      "URS-EXP-06", method="=='2.1.0'", expected="2.1.0", critical=FALSE)
 check("EXP-VR-03", "Package versions", { v<-sapply(c("NonCompart","PowerTOST","nlme"),function(p)as.character(packageVersion(p))); all(nchar(v)>0) },
       "URS-EXP-06", method="packageVersion", expected="All return strings", critical=TRUE)
 check("EXP-SH-01", "SHA-256 computable", nchar(digest(file="validation/validation.R",algo="sha256"))==64,
@@ -6723,12 +6723,12 @@ check("EXC-05", "Records hold the exclusions and reproduce them; a changed regis
     js$exclusions <- js$exclusions[1]   # drop the profile exclusion
     jsonlite::write_json(js, file.path(td, "analysis_settings.json"), auto_unbox = TRUE, digits = NA, null = "null", pretty = TRUE)
     owd <- setwd(td); out <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"), "reproduce_analysis.R", stdout = TRUE, stderr = TRUE)); setwd(owd)
-    js$schema_version == "1.4.0" && n_ex == 2 && match1 && "Exclusions" %in% wb_sheets &&
+    js$schema_version == "1.5.0" && n_ex == 2 && match1 && "Exclusions" %in% wb_sheets &&
       grepl("11. Exclusions", html, fixed = TRUE) && any(grepl("^Result: DIFFERENT", out))
   }, error = function(e) FALSE),
   "URS-EXP-01, URS-EXP-02, URS-EXP-03, URS-DAT-09", critical = TRUE,
   method = "Record with one sample and one profile exclusion; reproduction; then the profile exclusion removed from analysis_settings.json",
-  expected = "Schema 1.4.0 with both exclusions; Exclusions sheet and section; MATCH; DIFFERENT after the register was changed")
+  expected = "Schema 1.5.0 with both exclusions; Exclusions sheet and section; MATCH; DIFFERENT after the register was changed")
 
 check("EXC-06", "Edge cases: IV bolus pre-dose, steady-state trough, and a partial AUC across an excluded sample",
   tryCatch({
@@ -9160,6 +9160,240 @@ check("AUD2-25", "F2-25: NonCompart >= 0.8.5 steady-state shim matches NonCompar
 end_section("AUD2")
 
 # =============================================================================
+# SECTION AUD3: Fixes from the review of v2.0.1 (v2.1.0)
+# =============================================================================
+# One or more regression tests per finding of the review, each built from the
+# failing case. All of them fail on the code of v2.0.1.
+start_section("AUD3")
+
+a3_cm <- list(subject = "Subject", time = "Time", conc = "Concentration", treatment = "Treatment", period = "Period", sequence = "Sequence")
+a3_mapped <- function(raw) { cm <- auto_detect_columns(names(raw)); cm[!vapply(cm, function(v) is.null(v) || is.na(v) || identical(v, ""), logical(1))] }
+a3_qc <- function(raw, cm = a3_mapped(raw)) run_data_quality_check(raw, cm, 0)$findings
+a3_st <- list(admin_route = "extravascular", dose = 100, infusion_duration = 0, is_steady_state = FALSE, dose_unit = "mg",
+              time_unit = "h", conc_unit = "ng/mL", trap_method = "log", r2adj_threshold = 0.7, mw = 0)
+
+a3_methods <- function() {
+  suppressPackageStartupMessages({ library(shiny); library(bslib) })
+  source("R/mod_methods.R", local = TRUE)
+  gsub("\\s+", " ", gsub("<[^>]+>", "", htmltools::renderTags(methods_ui())$html))
+}
+
+check("AUD3-01", "A crossover without a Period column is refused as parallel groups and as a 2x2x2 crossover",
+  tryCatch({
+    d <- gld_xo[setdiff(names(gld_xo), c("Period", "Sequence"))]
+    a <- gld_refused(d, "parallel"); b <- gld_refused(d, "2x2x2"); q <- a3_qc(d)
+    a$none && b$none && "error" %in% a$type && "error" %in% b$type &&
+      grepl("at least one subject ID has data for more than one treatment", a$text, fixed = TRUE) &&
+      grepl("no Period column", b$text, fixed = TRUE) &&
+      any(q$Severity == "WARNING" & grepl("no Period column is mapped", q$Message, fixed = TRUE))
+  }, error = function(e) FALSE),
+  "URS-BE-02, URS-DAT-07", critical = TRUE,
+  method = "The 2x2x2 example without Period and Sequence, run through the real BE module as parallel groups and as 2x2x2; the data quality check on the same file",
+  expected = "Both runs stop with a message and no result; the quality check warns that no Period column is mapped")
+
+check("AUD3-02", "Parallel groups that share subject numbers are refused; groups with their own numbers still run",
+  tryCatch({
+    p <- read.csv("data/example_be_parallel.csv"); d <- p
+    d$Subject <- ave(d$Subject, d$Treatment, FUN = function(v) as.integer(factor(v)))
+    a <- gld_refused(d, "parallel"); b <- gld_refused(p, "parallel")
+    a$none && grepl("unique ID", a$text, fixed = TRUE) && !b$none && identical(b$res$be_result$design, "parallel")
+  }, error = function(e) FALSE),
+  "URS-BE-02", critical = TRUE,
+  method = "The parallel example with subjects renumbered from 1 in each group, and the example as shipped, through the real BE module",
+  expected = "The renumbered file is refused and the message asks for unique IDs; the example gives a result")
+
+check("AUD3-03", "A blank Period or Sequence cell is a quality error that names the sample, and stops the analysis",
+  tryCatch({
+    one <- function(col) { d <- gld_xo; d[[col]] <- as.character(d[[col]]); d[[col]][5] <- ""; d }
+    res <- vapply(c("Period", "Sequence"), function(col) {
+      d <- one(col); q <- a3_qc(d, a3_cm); a <- gld_refused(d, "2x2x2")
+      any(q$Severity == "ERROR" & grepl(paste0("blank ", tolower(col)), q$Message, ignore.case = TRUE)) &&
+        any(grepl(paste0("subject ", d$Subject[5], " at time ", d$Time[5]), unlist(q), fixed = TRUE)) && a$none
+    }, logical(1))
+    all(res) && !any(a3_qc(gld_xo, a3_cm)$Severity == "ERROR")
+  }, error = function(e) FALSE),
+  "URS-DAT-07, URS-BE-02", critical = TRUE,
+  method = "The 2x2x2 example with one Period cell and, separately, one Sequence cell emptied",
+  expected = "An ERROR finding with subject and time, and no bioequivalence result; no error for the unchanged file")
+
+check("AUD3-04", "Treatments given in different doses are reported with the result; equal doses are not",
+  tryCatch({
+    d <- gld_xo; d$Dose <- ifelse(d$Treatment == "Reference", 100, 50); e <- d; e$Dose <- 100
+    a <- gld_refused(d, "2x2x2"); b <- gld_refused(e, "2x2x2")
+    !a$none && !b$none && any(grepl("different doses (median Reference 100, Test 50)", a$res$be_result$m13a, fixed = TRUE)) &&
+      !any(grepl("different doses", c(b$text, b$res$be_result$m13a), fixed = TRUE)) &&
+      isTRUE(all.equal(a$res$be_result$ci_table$Point_Est, b$res$be_result$ci_table$Point_Est)) &&
+      grepl("2 level(s), 50, 100", as.character(dose_column_panel(d, c(a3_cm, dose = "Dose"), "mg")), fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-BE-02", critical = TRUE,
+  method = "The 2x2x2 example with a Dose column of 50 (Test) and 100 (Reference), and with 100 for both",
+  expected = "A note with both median doses for the first file and none for the second; the ratio itself is not changed; the dose panel lists both doses")
+
+check("AUD3-05", "A sequence label that does not fit the treatments is reported, and stops FDA RSABE",
+  tryCatch({
+    swap <- function(d) { s <- as.character(d$Sequence); own <- s[d$Subject == 1][1]
+      s[d$Subject == 1] <- setdiff(unique(s), own)[1]; d$Sequence <- s; d }
+    h <- read.csv("data/example_be_replicate_hvd.csv")
+    a <- gld_refused(swap(gld_xo), "2x2x2"); b <- gld_refused(swap(h), "2x2x4", list(be_approach = "rsabe"))
+    o <- gld_refused(h, "2x2x4", list(be_approach = "rsabe"))
+    txt <- "does not fit the treatments received by 1 subject(s): 1."
+    !a$none && any(grepl(txt, a$res$be_result$m13a, fixed = TRUE)) && b$none && grepl(txt, b$text, fixed = TRUE) &&
+      !o$none && !any(grepl("does not fit the treatments", c(o$text, o$res$be_result$m13a), fixed = TRUE))
+  }, error = function(e) FALSE),
+  "URS-BE-02", critical = TRUE,
+  method = "Subject 1 given the other sequence label in the 2x2x2 example and in the replicate example (RSABE); the unchanged replicate example",
+  expected = "A warning that names subject 1 for average bioequivalence; no RSABE result; no message for the unchanged file")
+
+check("AUD3-06", "Dose proportionality with several profiles per subject equals the within-subject estimate",
+  tryCatch({
+    set.seed(20261223)
+    d <- expand.grid(Subject = as.character(1:12), Dose = c(25, 50, 100, 200), stringsAsFactors = FALSE)
+    d$Treatment <- paste0("D", d$Dose)
+    d$CMAX <- exp(log(d$Dose) + rnorm(12, 0, 0.4)[as.integer(d$Subject)] + rnorm(nrow(d), 0, 0.12))
+    r <- dose_proportionality_table(d, setNames(d$Dose, paste(d$Subject, d$Treatment, sep = "||")), "CMAX")
+    f <- lm(log(CMAX) ~ factor(Subject) + log(Dose), d)
+    ols <- c(coef(f)[["log(Dose)"]], confint(f, "log(Dose)", level = 0.9))
+    r$Model == "random subject effect" && is.na(r$R2) && !r$Own_Dose && diff(ols[2:3]) < 0.7 * diff(c(confint(lm(log(CMAX) ~ log(Dose), d), "log(Dose)", level = 0.9))) &&
+      max(abs(c(r$Slope_beta, r$CI_90_Lower, r$CI_90_Upper) - ols)) < 6e-4
+  }, error = function(e) FALSE),
+  "URS-NCA-06", critical = TRUE,
+  method = "A simulated balanced study, 12 subjects at 4 doses; the slope and 90% interval against lm() with Subject as a fixed effect, which is the same estimate for balanced data",
+  expected = "Slope and limits agree at the three decimals of the table; the model is named; no R2")
+
+check("AUD3-07", "Dose proportionality keeps least squares for one profile per subject, and marks doses that are nearly all unique",
+  tryCatch({
+    d <- data.frame(Subject = as.character(1:18), Dose = rep(c(10, 30, 100), each = 6), stringsAsFactors = FALSE)
+    d$Treatment <- paste0("D", d$Dose); set.seed(7); d$CMAX <- exp(0.9 * log(d$Dose) + rnorm(18, 0, 0.2))
+    r <- dose_proportionality_table(d, setNames(d$Dose, paste(d$Subject, d$Treatment, sep = "||")), "CMAX")
+    f <- lm(log(CMAX) ~ log(Dose), d)
+    raw <- read_pk_file("data/example_theoph.csv"); cm <- a3_mapped(raw)
+    p <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1")); st <- a3_st; st$dose <- dose_by_profile(p$data, p$col_map)
+    th <- dose_proportionality_table(suppressWarnings(run_nca(p$data, p$col_map, st)), st$dose)
+    r$Model == "least squares" && !r$Own_Dose && max(abs(c(r$CI_90_Lower, r$CI_90_Upper) - confint(f, "log(Dose)", level = 0.9))) < 6e-4 &&
+      all(th$Own_Dose)
+  }, error = function(e) FALSE),
+  "URS-NCA-06", critical = TRUE,
+  method = "18 subjects at 3 doses against lm(); the theophylline example, whose doses per kg differ by subject",
+  expected = "Limits equal to lm(); the warning flag set for theophylline only")
+
+check("AUD3-08", "A data file named like a file of the record keeps its contents and reproduces",
+  tryCatch({
+    raw <- read_pk_file("data/example_theoph.csv"); cm <- a3_mapped(raw)[c("subject", "time", "conc")]
+    p <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1")); st <- modifyList(a3_st, list(dose = 320, conc_unit = "mg/L"))
+    res <- suppressWarnings(run_nca(p$data, p$col_map, st))
+    all(vapply(c("Results.xlsx", "app_results_reference.csv", "reproduced_results.csv"), function(nm) {
+      td <- tempfile("aud3_"); dir.create(td); f <- file.path(td, nm); zf <- file.path(td, "rec.zip")
+      if (grepl("xlsx$", nm)) openxlsx::write.xlsx(raw, f) else write.csv(raw, f, row.names = FALSE)
+      create_analysis_record(zf, res, st, cm, f, nm, blq_rule = "rule1", lloq = 0)
+      ex <- rec_unzip(zf); stored <- file.path(ex, paste0("source_data_", nm))
+      js <- jsonlite::fromJSON(file.path(ex, "analysis_settings.json"), simplifyDataFrame = FALSE)
+      file.exists(stored) && identical(unname(tools::md5sum(stored)), unname(tools::md5sum(f))) &&
+        identical(js$uploaded_file_name, nm) && grepl("\nResult: MATCH", rec_check_text(ex), fixed = TRUE)
+    }, logical(1)))
+  }, error = function(e) FALSE),
+  "URS-EXP-01, URS-EXP-02", critical = TRUE,
+  method = "Records made from the theophylline data uploaded as Results.xlsx, app_results_reference.csv and reproduced_results.csv",
+  expected = "The data are stored unchanged as source_data_<name>, the settings hold the uploaded name, and each record gives MATCH")
+
+check("AUD3-09", "A single-subject record shows its exclusions and checks in the summary and the workbook",
+  tryCatch({
+    raw <- read_pk_file("data/example_theoph.csv"); cm <- a3_mapped(raw)[c("subject", "time", "conc")]
+    p0 <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1")); pr <- data_profiles(p0$data, p0$col_map); lab <- pr$label[1]
+    rows0 <- profile_data_rows(p0$data, p0$col_map, lab)
+    ex <- exc_one("sample", pr$Subject[1], NA, NA, time = p0$data[[cm$time]][rows0][4], id = "s1")
+    p <- prepare_pk_dataset(raw, cm, list(lloq = 0, blq_rule = "rule1", exclusions = ex))
+    rows <- profile_data_rows(p$data, p$col_map, lab); tt <- p$data[[cm$time]][rows]; cc <- p$data[[cm$conc]][rows]
+    st <- c(modifyList(a3_st, list(dose = 320, conc_unit = "mg/L")), list(exclusions = ex))
+    td <- tempfile("aud3_"); dir.create(td); zf <- file.path(td, "one.zip")
+    create_single_analysis_record(zf, suppressWarnings(run_single_nca(tt, cc, st)), st, tt, cc, lab, "data/example_theoph.csv", "example_theoph.csv",
+                                  "rule1", 0, col_map = cm, checks = record_checks(NULL, "A note for this profile"))
+    d <- rec_unzip(zf); html <- paste(readLines(file.path(d, "analysis_summary.html"), warn = FALSE), collapse = "\n")
+    x <- file.path(d, "results.xlsx")
+    all(c("Checks", "Exclusions") %in% openxlsx::getSheetNames(x)) && grepl("Sample handling", html, fixed = TRUE) &&
+      grepl("A note for this profile", html, fixed = TRUE) && any(grepl("Sample handling", unlist(openxlsx::read.xlsx(x, "Exclusions")), fixed = TRUE)) &&
+      grepl("\nResult: MATCH", rec_check_text(d), fixed = TRUE)
+  }, error = function(e) FALSE),
+  "URS-EXP-01, URS-DAT-09", critical = TRUE,
+  method = "One sample of the first theophylline subject excluded; the record of that subject",
+  expected = "Checks and Exclusions sheets, the reason and the note in the HTML summary, and MATCH")
+
+check("AUD3-10", "The Figure Record script writes the caption of the figure in the app",
+  tryCatch({
+    s <- paste(generate_viz_script(), collapse = "\n"); viz <- paste(readLines("R/mod_path_viz.R", warn = FALSE), collapse = "\n")
+    cap <- c("Error bars: geometric mean", "Error bars: mean")
+    all(vapply(cap, function(k) grepl(k, s, fixed = TRUE) && grepl(k, viz, fixed = TRUE), logical(1)))
+  }, error = function(e) FALSE),
+  "URS-VIZ-09, URS-EXP-01", critical = FALSE,
+  method = "The figure script of the record against R/mod_path_viz.R",
+  expected = "The same caption texts in both")
+
+if (gxp_ok) {
+  check("AUD3-11", "A trail of 10,000 entries is read in under two seconds, with every field as written",
+    tryCatch({
+      p <- tempfile(fileext = ".sqlite"); con <- DBI::dbConnect(RSQLite::SQLite(), p); on.exit(DBI::dbDisconnect(con), add = TRUE)
+      DBI::dbExecute(con, "CREATE TABLE trail (seq INTEGER PRIMARY KEY, entry TEXT NOT NULL, hash TEXT NOT NULL)")
+      one <- function(i) gxp_env$.audit_entry(i, "ana", "analyst", "Validation Org", "analysis_run", if (i %% 2) NULL else "obj \u00e9 \"q\" / \\",
+                                              strrep("a", 64), NULL, if (i %% 5 == 0) list() else list(path = "be", x = 0.123456789, arr = c(1, 2)), "s", "p")
+      e <- vapply(1:100, one, ""); n <- 10000L
+      DBI::dbWriteTable(con, "trail", data.frame(seq = seq_len(n), entry = rep_len(e, n), hash = "h"), append = TRUE)
+      sec <- system.time(a <- gxp_env$audit_read(p))[["elapsed"]]
+      js <- lapply(e, jsonlite::fromJSON)
+      same <- function(k) identical(a[[k]][1:100], vapply(js, function(j) if (is.null(j[[k]])) NA_character_ else as.character(j[[k]]), ""))
+      DBI::dbExecute(con, "UPDATE trail SET entry = '{bad' WHERE seq = 3")
+      bad <- inherits(try(gxp_env$audit_read(p), silent = TRUE), "try-error")
+      nrow(a) == n && sec < 2 && all(vapply(c("time_utc", "user", "role", "organisation", "event", "object", "sha256"), same, logical(1))) &&
+        grepl("0.123456789", a$details[1], fixed = TRUE) && bad
+    }, error = function(e) FALSE),
+    "URS-GXP-05", critical = TRUE,
+    method = "10,000 entries with quotes, an accent, empty fields and nested details; audit_read() timed and compared with jsonlite; then one entry damaged",
+    expected = "Read in under 2 s with the same values; a damaged entry gives an error, not a shorter list")
+}
+
+check("AUD3-12", "AUCtau does not depend on how a value below the LLOQ after the last measurable concentration is coded",
+  tryCatch({
+    d <- data.frame(S = 1, T = c(0, 1, 2, 4, 8, 10), C = c("1", "10", "8", "4", "1", "<0.5")); cm <- list(subject = "S", time = "T", conc = "C")
+    z <- unlist(lapply(c("log", "linear"), function(trap) lapply(c(12, 9), function(tau) {
+      st <- modifyList(a3_st, list(is_steady_state = TRUE, tau = tau, trap_method = trap))
+      v <- sapply(c("rule1", "rule2", "rule6"), function(ru) {
+        p <- prepare_pk_dataset(d, cm, list(lloq = 0.5, blq_rule = ru)); b <- suppressWarnings(run_nca(p$data, p$col_map, st))
+        s <- suppressWarnings(run_single_nca(p$data$T, p$data$C, st, is_blq = p$data[[BLQ_FLAG_COLUMN]]))
+        c(b$AUCTAU, s[["AUCTAU"]], b$AUCTAU_PCTEXT, s[["AUCTAU_PCTEXT"]]) })
+      # by hand, linear method: 36.5 up to 8 h, then C = 1 at 8 h falling with a half-life of 2 h until tau
+      hand <- 36.5 + (1 - 2^(-(tau - 8) / 2)) / (log(2) / 2)
+      max(abs(v - v[, 1])) < 1e-9 && abs(v[1, 1] - v[2, 1]) < 1e-9 && (trap == "log" || abs(v[1, 1] - hand) < 1e-9) && v[3, 1] > 0
+    })))
+    all(z)
+  }, error = function(e) FALSE),
+  "URS-NCA-06, URS-DAT-04", critical = TRUE,
+  method = "One steady-state profile with '<0.5' as its last sample, BLQ rules 1 (missing), 2 and 6 (zero), both trapezoidal methods, tau after and before that sample, batch and single-subject",
+  expected = "The same AUCtau and extrapolated share under the three rules and on both paths; the linear result equals the hand calculation")
+
+check("AUD3-13", "Small defects: page title and language, file extensions in capitals, a file with only zero concentrations",
+  tryCatch({
+    app <- paste(readLines("app.R", warn = FALSE), collapse = "\n"); up <- paste(readLines("R/mod_data_upload.R", warn = FALSE), collapse = "\n")
+    z <- data.frame(Subject = 1, Time = 0:5, Concentration = 0)
+    q <- run_data_quality_check(z, list(subject = "Subject", time = "Time", conc = "Concentration"), 0)$findings
+    grepl('page_fluid\\(\\s*title = "NCA Assistant",\\s*lang\\s*= "en"', app) && grepl("tolower\\((tools::)?file_ext", up) &&
+      !any(grepl("10,000|Inf", unlist(q)))
+  }, error = function(e) FALSE),
+  "URS-UI-01, URS-DAT-01", critical = FALSE,
+  method = "Source of app.R and R/mod_data_upload.R; the data quality check on six zero concentrations",
+  expected = "Title and language set; the file extension compared in lower case; no message about very high values")
+
+check("AUD3-14", "The Methods page states the subject effect, the AUCtau rule and the type I error of ABEL",
+  tryCatch({
+    m <- paste(as.character(a3_methods()), collapse = " ")
+    p <- PowerTOST::power.scABEL(CV = 0.30, theta0 = 1.25, n = 24, design = "2x2x4", nsims = 1e6)
+    grepl("random intercept per subject", m, fixed = TRUE) && grepl("under every BLQ rule", m, fixed = TRUE) &&
+      grepl("up to 9.2%", m, fixed = TRUE) && grepl("8.0% for a", m, fixed = TRUE) && round(100 * p, 1) == 8.0
+  }, error = function(e) FALSE),
+  "URS-UI-02, URS-BE-02", critical = FALSE,
+  method = "The rendered Statistical Methods page; the quoted 8.0% recalculated with PowerTOST::power.scABEL() at CV 30% and a true ratio of 1.25",
+  expected = "The three statements are on the page and the figure is reproduced")
+
+end_section("AUD3")
+
+# =============================================================================
 # SECTION DOC: The statistics text says what the code does
 # =============================================================================
 # The Statistical Methods page, the help topics and the scope statement are
@@ -9307,7 +9541,7 @@ check("DOC-05", "The counts in the READMEs, the version history and the protocol
     zip_txt <- function(f) { td <- tempfile(); dir.create(td); utils::unzip(f, "word/document.xml", exdir = td)
       gsub("<[^>]+>", "", paste(readLines(file.path(td, "word", "document.xml"), warn = FALSE, encoding = "UTF-8"), collapse = "")) }
     iq <- zip_txt("validation/NCA_Assistant_IQOQPQ.docx"); urs <- zip_txt("validation/NCA_Assistant_URS.docx")
-    man <- zip_txt("NCA_Assistant_User_Manual_v2.0.docx")
+    man <- zip_txt("NCA_Assistant_User_Manual_v2.1.docx")
     ok <- c(
       identical(num(r1, "executes (\\d+) automated tests \\(plus (\\d+) manual"), c(n_auto, n_man)),
       identical(num(r2, "runs \\*\\*(\\d+) automated tests\\*\\*"), n_auto),

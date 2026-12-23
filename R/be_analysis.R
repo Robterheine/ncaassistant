@@ -1080,6 +1080,28 @@ predose_above_5pct_note <- function(pk_data, col_map, verdict = TRUE) {
            ". A pre-dose concentration also points to carry-over or an endogenous level.")
 }
 
+#' Say so when Test and Reference were given in different doses
+#'
+#' The comparison uses exposure as measured, without dose correction. Doses per
+#' kg are compared per kg, because groups differ in body weight.
+#' @return NULL, or one message when the median doses differ by more than 5%
+be_dose_difference_note <- function(pk_data, col_map) {
+  if (is.null(col_map$dose) || !col_map$dose %in% names(pk_data)) return(NULL)
+  d <- pk_data
+  if (!is.null(col_map$dose_weight) && col_map$dose_weight %in% names(d))
+    d[[col_map$dose]] <- suppressWarnings(as.numeric(d[[col_map$dose]]) / as.numeric(d[[col_map$dose_weight]]))
+  dose <- dose_by_profile(d, col_map)
+  pk <- profile_key(d, col_map)
+  trt <- pk$parts$Treatment[match(names(dose), pk$key)]
+  ok <- is.finite(dose) & dose > 0 & !is.na(trt)
+  m <- tapply(dose[ok], trt[ok], stats::median)
+  if (length(m) != 2 || max(m) <= 1.05 * min(m)) return(NULL)
+  paste0("The treatments were given in different doses (median ",
+         paste(paste(names(m), format(signif(m, 4), trim = TRUE)), collapse = ", "),
+         if (!is.null(col_map$dose_weight)) " per kg", "). The ratio and its confidence interval compare the exposure ",
+         "as measured, without dose correction. Check that the protocol intends this comparison.")
+}
+
 be_m13a_checks <- function(pk_data, col_map, nca_res, ci_df, is_ss = FALSE, exclusions = NULL) {
   out <- character(0)
   if (!is.null(exclusions)) {
@@ -1348,6 +1370,8 @@ run_be_analysis <- function(nca_res, pk_data, col_map, be_settings, nca_settings
                                           be_sequence_orders(be_data, subj_col_be, trt_col_be, per_col, seq_col))
     if (!is.null(mismatch)) return(halt(paste("The analysis was not run.", mismatch)))
   }
+  dose_note <- be_dose_difference_note(if (is.null(data_unexcluded)) pk_data else data_unexcluded, cm)
+  if (!is.null(dose_note)) warn_run(dose_note, 15)
 
   # Warn when no Sequence column is mapped for crossover designs
   if (is.null(seq_col) &&
@@ -1406,6 +1430,22 @@ run_be_analysis <- function(nca_res, pk_data, col_map, be_settings, nca_settings
       !is.null(s$approach) && s$approach != "standard") {
     notify(paste0("The approach you chose is not available for the design analysed (",
                   design_used$design, "), so the standard approach was used."), "warning", NULL)
+  }
+
+  # A sequence label that contradicts the order the subject received. RSABE
+  # estimates its contrasts within sequences, so a wrong label moves its result
+  if (!identical(be_design_model(design_used$design), "parallel")) {
+    off <- be_sequence_mismatch(be_data[excl_ok, , drop = FALSE], subj_col_be, trt_col_be, per_col, seq_col)
+    if (length(off) > 0) {
+      off_msg <- paste0("The Sequence column does not fit the treatments received by ", length(off), " subject(s): ",
+                        paste(head(off, 10), collapse = ", "), if (length(off) > 10) ", ..." else "",
+                        ". Either the label or the Treatment or Period of these subjects is wrong. ",
+                        "Check them against the randomisation list.")
+      if (identical(approach, "rsabe"))
+        return(halt(paste("The analysis was not run.", off_msg, "FDA RSABE is calculated within sequences, so a wrong",
+                          "label changes its result.")))
+      warn_run(off_msg, 15)
+    }
   }
   ci_results <- list()
   scaled_details <- list()
@@ -1662,6 +1702,23 @@ be_sequence_orders <- function(be_data, subj_col, trt_col, per_col, seq_col) {
   lab <- vapply(by_subject, function(i) as.character(d[[seq_col]])[i[1]], "")
   out <- vapply(split(pat, lab), function(x) names(sort(table(x), decreasing = TRUE))[1], "")
   out[order(names(out))]
+}
+
+#' Subjects whose treatments do not follow the order of their sequence label
+#'
+#' Each profile is compared with the usual order of its label
+#' (be_sequence_orders()), so a subject who misses a period is checked too.
+#' @return character vector of subject IDs, empty when all fit or nothing can be compared
+be_sequence_mismatch <- function(be_data, subj_col, trt_col, per_col, seq_col) {
+  orders <- be_sequence_orders(be_data, subj_col, trt_col, per_col, seq_col)
+  if (is.null(orders)) return(character(0))
+  p <- suppressWarnings(as.numeric(as.character(be_data[[per_col]])))
+  if (anyNA(p)) p <- as.numeric(factor(as.character(be_data[[per_col]])))
+  pos <- match(p, sort(unique(p)))
+  usual <- strsplit(orders, "|", fixed = TRUE)[as.character(be_data[[seq_col]])]
+  expected <- mapply(function(o, i) if (is.null(o)) NA_character_ else o[i], usual, pos)
+  off <- !is.na(expected) & as.character(be_data[[trt_col]]) != expected
+  unique(as.character(be_data[[subj_col]])[off])
 }
 
 #' Per-treatment PK summary statistics for a bioequivalence study

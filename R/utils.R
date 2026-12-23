@@ -890,9 +890,8 @@ lz_profile_choices <- function(result) {
 #' are, so the panel says which unit the analysis assumes, and warns when the
 #' values look like doses per kg (dose_looks_per_kg() in R/pipeline.R).
 dose_column_panel <- function(data, col_map, dose_unit) {
-  per_subj <- tapply(suppressWarnings(as.numeric(data[[col_map$dose]])), data[[col_map$subject]],
-                     function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE))
-  lv <- sort(unique(signif(per_subj[!is.na(per_subj)], 6)))
+  per_prof <- dose_by_profile(data, col_map)
+  lv <- sort(unique(signif(unname(per_prof[!is.na(per_prof)]), 6)))
   shown <- paste0(paste(utils::head(lv, 6), collapse = ", "), if (length(lv) > 6) ", ..." else "")
   tagList(
     tags$div(class = "alert alert-info py-2 small mb-2", role = "status",
@@ -946,9 +945,13 @@ safe_excel_sheet_name <- function(base, existing = character(0)) {
 #' Exploratory power-model dose proportionality (Smith et al., Pharm Res 2000;17:1278-83)
 #'
 #' Fits ln(PK) = alpha + beta * ln(Dose) across unexcluded profiles when at
-#' least three distinct positive doses exist. Reports beta, its 90% confidence
-#' interval, R-squared, the dose ratio r = D_max / D_min, and the Smith/Hummel
-#' critical interval [1 + ln(0.80)/ln(r), 1 + ln(1.25)/ln(r)].
+#' least three distinct positive doses exist. When a subject has more than one
+#' profile, the model has a random intercept per subject (nlme, REML), because
+#' profiles of one subject are not independent; otherwise it is ordinary least
+#' squares. Reports beta, its 90% confidence interval, R-squared (least squares
+#' only), the dose ratio r = D_max / D_min, and the Smith/Hummel critical
+#' interval [1 + ln(0.80)/ln(r), 1 + ln(1.25)/ln(r)]. Own_Dose is TRUE when most
+#' dose levels have a single profile, as with doses calculated from body weight.
 dose_proportionality_table <- function(nca_res, doses,
                                        params = c("CMAX", "AUCLST", "AUCIFO", "AUCTAU"),
                                        conf_level = 0.90) {
@@ -980,12 +983,25 @@ dose_proportionality_table <- function(nca_res, doses,
     ok <- ok_d & is.finite(y) & y > 0
     if (sum(ok) < 3L || length(unique(signif(d_vec[ok], 8))) < 3L) return(NULL)
     ld <- log(d_vec[ok]); ly <- log(y[ok])
-    fit <- tryCatch(stats::lm(ly ~ ld), error = function(e) NULL)
-    if (is.null(fit) || fit$df.residual < 1L) return(NULL)
-    sm <- summary(fit)
-    if (!"ld" %in% rownames(sm$coefficients)) return(NULL)
-    b <- unname(sm$coefficients["ld", 1]); se <- unname(sm$coefficients["ld", 2])
-    tq <- stats::qt(1 - (1 - conf_level) / 2, fit$df.residual)
+    repeated <- "Subject" %in% names(r) && anyDuplicated(subj_k[ok]) > 0
+    est <- if (repeated) {
+      dd <- data.frame(ly = ly, ld = ld, subj = factor(subj_k[ok]))
+      fit <- tryCatch(suppressWarnings(nlme::lme(ly ~ ld, random = ~ 1 | subj, data = dd, method = "REML")),
+                      error = function(e) tryCatch(suppressWarnings(
+                        nlme::lme(ly ~ ld, random = ~ 1 | subj, data = dd, method = "REML",
+                                  control = nlme::lmeControl(opt = "optim"))), error = function(e2) NULL))
+      if (is.null(fit)) c(NA, NA, NA, NA) else
+        c(summary(fit)$tTable["ld", c("Value", "Std.Error", "DF")], NA)
+    } else {
+      fit <- tryCatch(stats::lm(ly ~ ld), error = function(e) NULL)
+      if (is.null(fit) || fit$df.residual < 1L) return(NULL)
+      sm <- summary(fit)
+      if (!"ld" %in% rownames(sm$coefficients)) return(NULL)
+      c(sm$coefficients["ld", 1:2], fit$df.residual, sm$r.squared)
+    }
+    est <- unname(est)
+    b <- est[1]; se <- est[2]
+    tq <- if (is.finite(est[3]) && est[3] >= 1) stats::qt(1 - (1 - conf_level) / 2, est[3]) else NA_real_
     ci_lo <- b - tq * se; ci_hi <- b + tq * se
     ratio <- max(d_vec[ok]) / min(d_vec[ok])
     crit_lo <- if (ratio > 1) 1 + log(0.80) / log(ratio) else NA_real_
@@ -998,11 +1014,14 @@ dose_proportionality_table <- function(nca_res, doses,
       Slope_beta = round(b, 3),
       CI_90_Lower = round(ci_lo, 3),
       CI_90_Upper = round(ci_hi, 3),
-      R2 = round(sm$r.squared, 3),
+      R2 = round(est[4], 3),
       Smith_Lower = round(crit_lo, 3),
       Smith_Upper = round(crit_hi, 3),
-      Conclusion = if (is.finite(crit_lo) && ci_lo >= crit_lo && ci_hi <= crit_hi)
-        "90% CI within critical range" else "Inconclusive / outside critical range",
+      Conclusion = if (!is.finite(ci_lo)) "Model could not be fitted" else
+        if (is.finite(crit_lo) && ci_lo >= crit_lo && ci_hi <= crit_hi)
+          "90% CI within critical range" else "Inconclusive / outside critical range",
+      Model = if (repeated) "random subject effect" else "least squares",
+      Own_Dose = stats::median(table(signif(d_vec[ok], 8))) < 2,
       stringsAsFactors = FALSE
     )
   })

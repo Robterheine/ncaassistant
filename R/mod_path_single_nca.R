@@ -909,8 +909,10 @@ path_single_nca_server <- function(id, shared) {
             shared$study_info$adnca else NULL
 
           fallback_dir <- NULL
+          copy_note <- NULL
           on.exit(if (!is.null(fallback_dir)) unlink(fallback_dir, recursive = TRUE), add = TRUE)
           if (has_file && (is.null(original_path) || !file.exists(original_path))) {
+            copy_note <- fallback_copy_note(original_name)
             original_path <- fallback_copy_path(original_name)
             fallback_dir <- dirname(original_path)
             original_name <- basename(original_path)
@@ -962,7 +964,8 @@ path_single_nca_server <- function(id, shared) {
             col_map            = if (has_file) shared$col_map else NULL,
             read_args          = read_args,
             adnca              = adnca_rec,
-            is_blq             = d$is_blq
+            is_blq             = d$is_blq,
+            checks             = record_checks(if (has_file) shared$qc_result, c(pauc_notes(), copy_note))
           )
           gxp_record_done(file, record_file_name(), "single_nca", input$record_study, rec_out,
                           data_sha256 = .or(local$gxp_data_sha, NA_character_))

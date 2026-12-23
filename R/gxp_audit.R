@@ -147,34 +147,20 @@ audit_head <- function(path = gxp_config()$trail) {
 }
 
 #' The trail as a data frame, one row per entry
+#'
+#' SQLite takes the fields out of the JSON entries. Parsing every entry in R took
+#' about 1 ms each, and this function runs before every analysis and at sign-in,
+#' so a long trail made the app slow. An unreadable entry stops the function.
 #' @param newest_first Order of the rows
 audit_read <- function(path = gxp_config()$trail, newest_first = FALSE) {
   con <- .audit_connect(path)
   on.exit(DBI::dbDisconnect(con))
-  rows <- DBI::dbGetQuery(con, paste("SELECT seq, entry, hash FROM trail ORDER BY seq",
-                                     if (newest_first) "DESC" else "ASC"))
-  if (nrow(rows) == 0)
-    return(data.frame(seq = integer(0), time_utc = character(0), user = character(0),
-                      role = character(0), organisation = character(0), event = character(0),
-                      object = character(0), sha256 = character(0), reason = character(0),
-                      details = character(0), session = character(0), hash = character(0),
-                      stringsAsFactors = FALSE))
-  fld <- function(e, k) { v <- e[[k]]; if (is.null(v)) NA_character_ else as.character(v)[1] }
-  parsed <- lapply(rows$entry, jsonlite::fromJSON, simplifyVector = FALSE)
-  data.frame(
-    seq = rows$seq,
-    time_utc = vapply(parsed, fld, "", "time_utc"),
-    user = vapply(parsed, fld, "", "user"),
-    role = vapply(parsed, fld, "", "role"),
-    organisation = vapply(parsed, fld, "", "organisation"),
-    event = vapply(parsed, fld, "", "event"),
-    object = vapply(parsed, fld, "", "object"),
-    sha256 = vapply(parsed, fld, "", "sha256"),
-    reason = vapply(parsed, fld, "", "reason"),
-    details = vapply(parsed, function(e) as.character(jsonlite::toJSON(e$details, auto_unbox = TRUE,
-                                                                        null = "null")), ""),
-    session = vapply(parsed, fld, "", "session"),
-    hash = rows$hash, stringsAsFactors = FALSE)
+  fields <- c("time_utc", "user", "role", "organisation", "event", "object", "sha256", "reason", "details", "session")
+  rows <- DBI::dbGetQuery(con, paste0(
+    "SELECT seq, ", paste(sprintf("CAST(json_extract(entry, '$.%s') AS TEXT) AS %s", fields, fields), collapse = ", "),
+    ", hash FROM trail ORDER BY seq ", if (newest_first) "DESC" else "ASC"))
+  rows[-1] <- lapply(rows[-1], as.character)
+  rows
 }
 
 #' Check the whole chain
