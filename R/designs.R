@@ -100,8 +100,17 @@ check_design_against_data <- function(code, detected, orders = NULL) {
       return(paste0("Parallel groups was selected, but the data have ", detected$n_periods, " periods. ",
                     "A parallel study has one period per subject. Select the crossover design that matches the ",
                     "study, or check the Period column on the Upload page."))
+    # The same subject in both groups breaks the independence the model assumes
+    if (isTRUE(detected$several_treatments_per_subject))
+      return(paste0("Parallel groups was selected, but at least one subject ID has data for more than one treatment. ",
+                    "If this is a crossover study, map the Period column on the Upload page and select the crossover ",
+                    "design. If it is a parallel-group study, give every subject a unique ID across the groups."))
     return(NULL)
   }
+  if (row$model == "crossover" && isTRUE(detected$n_periods <= 1) && isTRUE(detected$several_treatments_per_subject))
+    return(paste0("The selected design (", row$label, ") is a crossover, but the data have no Period column with ",
+                  "two or more periods. Without it the period effect cannot be estimated, so the analysis gives no ",
+                  "bioequivalence verdict. Map the Period column on the Upload page, or add it to the file."))
   if (row$model == "crossover" && isTRUE(detected$n_periods <= 1))
     return(paste0("The selected design (", row$label, ") is a crossover, but the data have one period ",
                   "per subject. Either no Period column is mapped or the study is a parallel-group study. ",
@@ -236,5 +245,6 @@ planner_power <- function(n, atype, alpha, theta0, theta1, theta2, cv_dec, cv_wr
 design_label <- function(code) {
   if (is.null(code) || length(code) != 1 || is.na(code)) return("")
   if (code %in% BE_DESIGNS$code) return(BE_DESIGNS$label[BE_DESIGNS$code == code])
-  switch(code, single_arm = "Single arm", unknown = "Not determined", code)
+  switch(code, single_arm = "Single arm", crossover_no_period = "Crossover without a Period column",
+         unknown = "Not determined", code)
 }

@@ -67,22 +67,25 @@ for r in d.tables[0].rows:
     if r.cells[0].text == "Date": set_cell(r.cells[1], "December 2026")
 
 set_text(para("Release v"),
-  f"Release v{V} adds validation section XO2 (XO2-01 to XO2-05: 4 CRITICAL, 1 SUPPORTIVE), benchmarking 2x2x2 crossover "
-  "bioequivalence against all eight published reference datasets (A to H) of Schutz, Labes & Fuglsang (AAPS J 2014;16:1292-1297, "
-  "doi:10.1208/s12248-014-9661-0). No calculation code changed, so all NCA, bioequivalence and sample-size results are identical "
-  "to v2.0.0. No URS requirement IDs were added or removed (96 requirements, all 96 covered by automated tests). Earlier change "
-  "assessments for v2.0.0, v1.9.1 and v1.9.0 remain in git history and the app's Version History.")
+  f"Release v{V} corrects the findings of a review of v2.0.1 and adds validation section AUD3 (AUD3-01 to AUD3-14: 11 CRITICAL, "
+  "3 SUPPORTIVE). Results change in three cases: bioequivalence runs that are now refused (a subject ID with data for both "
+  "treatments under a parallel design, a blank Period, Treatment or Sequence cell, and under FDA RSABE a sequence label that does "
+  "not fit the treatments), dose proportionality when subjects have several profiles (random subject effect), and AUCtau when "
+  "values below the LLOQ follow the last measurable concentration before the end of the dosing interval. All other NCA, "
+  "bioequivalence and sample-size results are those of v2.0.1, as the unchanged reference tests show. No URS requirement IDs were "
+  "added or removed (96 requirements, all 96 covered by automated tests). Earlier change assessments remain in git history and the "
+  "app's Version History.")
 set_text(para("What changed in v"),
-  f"What changed in v{V}: validation/fixtures/crossover_2x2x2_datasets.csv and validation/fixtures/crossover_2x2x2_reference.csv "
-  "(the eight published 2x2x2 crossover reference datasets and Table I consensus 90% CIs), validation/validation.R (section XO2 "
-  "and EXP-VR-02 version check), R/mod_methods.R (benchmark dataset citations), app.R (APP_VERSION and Version History), READMEs, "
-  "manual, URS, release manifest and protocol.")
+  f"What changed in v{V}: R/pipeline.R (design detection, blank design cells, AUCtau), R/designs.R (refusals), R/be_analysis.R "
+  "(dose and sequence checks), R/data_quality.R, R/utils.R (dose proportionality, dose panel), R/export_record.R (reserved file "
+  "names, single-subject checks and exclusions, figure caption, settings schema 1.5.0), R/gxp_audit.R and R/gxp_sign.R (reading "
+  "the audit trail), R/mod_data_upload.R, R/mod_path_multi_nca.R and R/mod_path_single_nca.R, R/mod_methods.R and "
+  "R/mod_data_guide.R (text), app.R (page title and language, APP_VERSION, Version History), CLAUDE.md, READMEs, manual, URS, "
+  "validation.R, release manifest and protocol.")
 set_text(para("Existing tests touched in v"),
-  f"Existing tests touched in v{V}: EXP-VR-02 checks APP_VERSION {V}, IQ-REL-01 checks validation/release_manifest.csv for v{V}, "
-  "and DOC-05 checks the updated automated test count (676 automated, 82 manual). Five new automated tests (XO2-01 to XO2-05: "
-  "4 CRITICAL, 1 SUPPORTIVE) verify sequence counts and degrees of freedom, exact 2-decimal agreement with Table I consensus "
-  "(including imbalanced sets C and H), unrounded agreement with Chow & Liu closed-form equations and 10^6x scale invariance, "
-  "mixed-effects agreement and REML boundary clamping when MS(Subject) < MS(Residual), and Type III Sequence F-tests. No test was removed.")
+  f"Existing tests touched in v{V}: EXP-VR-02 checks APP_VERSION {V}, EXC-05 expects settings schema 1.5.0, DOC-05 reads the "
+  "renamed manual, and IQ-REL-01 checks the new release manifest. The 14 new tests were also run on the code of v2.0.1, where each "
+  "of them fails. No test was removed and no stored reference result was changed.")
 set_text(para("3. Operational/Performance Qualification"), "3. Operational/Performance Qualification - Automated Tests")
 
 env = table_after(para("1.1 Test Environment"))
@@ -116,6 +119,7 @@ sections = [("DAT", "Data Handling (OQ)"), ("NCA", "NCA (OQ/PQ)"), ("BE", "Bioeq
             ("RSA", "FDA Reference-Scaled Bioequivalence (OQ/PQ)"), ("ABL", "EMA Expanding Limits (OQ/PQ)"),
             ("GLD", "BE Run and Record (OQ/PQ)"), ("AUD", "Statistical, Code and Stability Audit v1.9.1 (OQ/PQ)"),
             ("AUD2", "Multi-Perspective Regulatory, Statistical and Code Audit v2.0.0 (OQ/PQ)"),
+            ("AUD3", "Review of v2.0.1 (OQ/PQ)"),
             ("DOC", "Text Matches the Code (OQ)")]
 known = {s for s, _ in sections} | {"IQ", "MAN"}
 assert {r["Section"] for r in rows} <= known, {r["Section"] for r in rows} - known

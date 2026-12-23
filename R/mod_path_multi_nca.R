@@ -733,7 +733,7 @@ path_multi_nca_server <- function(id, shared) {
           tags$td(tags$strong(sprintf("%.3f", rw$Slope_beta))),
           tags$td(sprintf("[%.3f, %.3f]", rw$CI_90_Lower, rw$CI_90_Upper)),
           tags$td(sprintf("[%.3f, %.3f]", rw$Smith_Lower, rw$Smith_Upper)),
-          tags$td(sprintf("%.3f", rw$R2)),
+          tags$td(if (is.na(rw$R2)) "\u2013" else sprintf("%.3f", rw$R2)),
           tags$td(rw$Conclusion)
         )
       })
@@ -745,7 +745,14 @@ path_multi_nca_server <- function(id, shared) {
           class = "py-2 small",
           tags$p(class = "text-muted mb-2",
                  "Fitted across unexcluded profiles with positive exposure and at least three distinct doses ",
-                 "(Smith et al., Pharm Res 2000;17:1278-1283; ordinary least squares across profiles, exploratory when subjects contribute multiple doses)."),
+                 "(Smith et al., Pharm Res 2000;17:1278-1283). ",
+                 if (any(dp$Model == "random subject effect"))
+                   "Subjects have more than one profile, so the model has a random subject effect; R\u00B2 is not reported for it."
+                 else "Each subject has one profile; the model was fitted by ordinary least squares."),
+          if (any(dp$Own_Dose))
+            tags$div(class = "alert alert-warning py-2 mb-2",
+                     "Most dose levels have only one profile. If the doses were calculated from body weight, dose and ",
+                     "body weight cannot be told apart, and this table does not test dose proportionality."),
           tags$div(
             class = "table-responsive",
             tags$table(

@@ -368,7 +368,7 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
           paste("Max:", signif(max(conc_valid), 3)),
           "Verify concentration units. Did you mean µg/L instead of mg/L?")
     }
-    if (min(conc_valid[conc_valid > 0]) > 10000) {
+    if (any(conc_valid > 0) && min(conc_valid[conc_valid > 0]) > 10000) {
       add("INFO", "Concentration",
           "All non-zero concentrations > 10,000",
           paste("Min non-zero:", signif(min(conc_valid[conc_valid > 0]), 3)),
@@ -508,7 +508,8 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
   
   if (!is.null(col_map$treatment) && col_map$treatment %in% names(data)) {
     trt_col <- col_map$treatment
-    treatments <- unique(data[[trt_col]])
+    not_blank <- function(v) v[!is.na(v) & nzchar(trimws(as.character(v)))]
+    treatments <- unique(not_blank(data[[trt_col]]))
     n_trt <- length(treatments)
     
     add("OK", "Design",
@@ -525,7 +526,7 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
     if (n_trt >= 2) {
       incomplete <- c()
       for (s in subjects) {
-        s_trts <- unique(data[[trt_col]][data[[subj_col]] == s])
+        s_trts <- unique(not_blank(data[[trt_col]][data[[subj_col]] == s]))
         if (length(s_trts) < n_trt) {
           incomplete <- c(incomplete, s)
         }
@@ -549,20 +550,28 @@ run_data_quality_check <- function(data, col_map, lloq = 0, dec = ".") {
         add("OK", "Design",
             "All subjects have data for all treatments (complete crossover)")
       }
+      if (identical(detect_study_design(data, col_map)$type, "crossover_no_period"))
+        add("WARNING", "Design",
+            "Subjects have more than one treatment, but no Period column is mapped",
+            "This is a crossover without its periods, or a parallel-group study in which subject IDs were used twice.",
+            paste0("Map the Period column for a crossover, or give every subject a unique ID in a parallel-group study. ",
+                   "Bioequivalence Testing gives no verdict for these data as they are."))
     }
   }
   
   # Period/Sequence checks
   if (!is.null(col_map$period) && col_map$period %in% names(data)) {
     periods <- unique(data[[col_map$period]])
+    periods <- periods[!is.na(periods) & nzchar(trimws(as.character(periods)))]
     add("OK", "Design",
         paste(length(periods), "periods:", paste(sort(periods), collapse = ", ")))
   }
   
   if (!is.null(col_map$sequence) && col_map$sequence %in% names(data)) {
     seqs <- unique(data[[col_map$sequence]])
+    seqs <- seqs[!is.na(seqs) & nzchar(trimws(as.character(seqs)))]
     subj_per_seq <- table(
-      unique(data[, c(subj_col, col_map$sequence)])[[ col_map$sequence ]]
+      unique(data[data[[col_map$sequence]] %in% seqs, c(subj_col, col_map$sequence)])[[ col_map$sequence ]]
     )
     add("OK", "Design",
         paste0(length(seqs), " sequences: ",

@@ -6,7 +6,7 @@
 
 # Schema version for analysis_settings.json / figure_settings.json. Increment
 # when the settings structure changes so downstream tooling can branch on it.
-RECORD_SCHEMA_VERSION <- "1.4.0"
+RECORD_SCHEMA_VERSION <- "1.5.0"
 
 #' Zip the contents of a directory into output_path without changing the global
 #' working directory (session-safe in multi-session Shiny deployments).
@@ -48,6 +48,19 @@ zip_record_dir <- function(rec_dir, output_path) {
     stop("Could not create zip archive: output file was not written.", call. = FALSE)
 
   invisible(output_path)
+}
+
+#' The name under which the uploaded data file is stored in a record
+#'
+#' A record has files of its own. A data file with one of their names would be
+#' overwritten by them, so it is stored as source_data_<name>; the settings and
+#' the summary keep the name of the upload.
+record_data_name <- function(name) {
+  own <- c("results.xlsx", "app_results_reference.csv", "app_be_reference.csv", "app_be_sensitivity_reference.csv",
+           "reproduced_results.csv", "reproduced_be_results.csv", "manual_entry.csv", "data_integrity.txt",
+           "reproduction_check.txt", "adnca_conversion_log.txt")
+  # Case is ignored: Windows and macOS treat Results.xlsx and results.xlsx as one file
+  if (tolower(name) %in% own) paste0("source_data_", name) else name
 }
 
 #' SHA-256 hash of a file, or a placeholder when it can't be computed.
@@ -148,7 +161,8 @@ generate_summary_html <- function(settings, col_map, file_name, file_hash,
                                    blq_rule, lloq, analyst, study_name,
                                    n_subjects, n_obs, analysis_type = "NCA",
                                    lz_overrides = NULL, reproduction = NULL, checks = NULL,
-                                   data_source = NULL, exclusions = NULL, be_recomputed = FALSE) {
+                                   data_source = NULL, exclusions = NULL, be_recomputed = FALSE,
+                                   uploaded_name = file_name) {
   
   ver <- tryCatch(get("APP_VERSION", envir = globalenv()), error = function(e) "?")
   r_ver <- tryCatch(R.version.string, error = function(e) "R")
@@ -245,6 +259,8 @@ recomputed by the script.', '
 <h2>2. Data File</h2>
 <table>
 <tr><th>File name</th><td><code>', htmltools::htmlEscape(file_name), '</code>',
+  if (!identical(uploaded_name, file_name))
+    paste0(' (uploaded as <code>', htmltools::htmlEscape(uploaded_name), '</code>)') else '',
   if (identical(data_source, "example")) ' (bundled example dataset)' else '', '</td></tr>
 <tr><th>SHA-256 hash</th><td><span class="hash">', file_hash, '</span></td></tr>
 </table>
@@ -444,7 +460,8 @@ create_analysis_record <- function(output_path, results, settings, col_map,
                                     data_source = NULL) {
   
   # The name comes from the browser: keep only the file name, never a path
-  original_file_name <- basename(original_file_name)
+  uploaded_name <- basename(original_file_name)
+  original_file_name <- record_data_name(uploaded_name)
 
   # Create temp directory
   # A folder of its own: sessions share one R process (and its tempdir()),
@@ -513,17 +530,7 @@ create_analysis_record <- function(output_path, results, settings, col_map,
     }
     add_cdisc_code_sheet(wb, names(results)[vapply(results, is.numeric, logical(1))],
                          settings$admin_route, isTRUE(settings$is_steady_state))
-    if (!is.null(checks)) {
-      openxlsx::addWorksheet(wb, "Checks")
-      openxlsx::writeData(wb, "Checks", if (nrow(checks) > 0) checks else
-        data.frame(Source = "", Severity = "", Message = "No data quality findings and no notes from the analysis.",
-                   Detail = ""))
-    }
-    ex_sheet <- exclusion_sheet(settings$exclusions)
-    if (!is.null(ex_sheet)) {
-      openxlsx::addWorksheet(wb, "Exclusions")
-      openxlsx::writeData(wb, "Exclusions", ex_sheet)
-    }
+    .add_checks_and_exclusions(wb, checks, settings$exclusions)
     openxlsx::saveWorkbook(wb, file.path(rec_dir, "results.xlsx"), overwrite = TRUE)
   }, error = function(e) stop("Could not create results.xlsx: ", conditionMessage(e), call. = FALSE))
 
@@ -559,6 +566,7 @@ create_analysis_record <- function(output_path, results, settings, col_map,
       study_name      = study_name,
       analysis_type   = analysis_type,
       input_file      = original_file_name,
+      uploaded_file_name = uploaded_name,
       data_sha256     = data_sha256,
       data_copy       = if (is.null(data_copy_note)) "the uploaded file" else data_copy_note,
       pipeline_sha256 = pipeline_sha256,
@@ -627,7 +635,7 @@ create_analysis_record <- function(output_path, results, settings, col_map,
   # 4. Data integrity manifest (source data, settings, results, pipeline code)
   tryCatch({
     write_integrity_manifest(rec_dir, c(list(
-      "Source data"       = original_file_path,
+      "Source data"       = file.path(rec_dir, original_file_name),
       "Analysis settings" = file.path(rec_dir, "analysis_settings.json"),
       "Results (Excel)"   = file.path(rec_dir, "results.xlsx"),
       "Reference results" = file.path(rec_dir, "app_results_reference.csv"),
@@ -647,7 +655,7 @@ create_analysis_record <- function(output_path, results, settings, col_map,
                                    study_name, n_subjects, n_obs, analysis_type,
                                    lz_overrides, reproduction = verdict, checks = checks,
                                    data_source = data_source, exclusions = settings$exclusions,
-                                   be_recomputed = !is.null(be_record))
+                                   be_recomputed = !is.null(be_record), uploaded_name = uploaded_name)
     writeLines(html, file.path(rec_dir, "analysis_summary.html"))
   }, error = function(e) warning("Could not create summary HTML: ", e$message))
 
@@ -693,9 +701,11 @@ create_single_analysis_record <- function(output_path, result, settings,
                                            read_args = NULL,
                                            adnca = NULL,
                                            data_source = NULL,
-                                           is_blq = NULL) {
+                                           is_blq = NULL,
+                                           checks = NULL) {
 
-  original_file_name <- basename(original_file_name)
+  uploaded_name <- basename(original_file_name)
+  original_file_name <- record_data_name(uploaded_name)
   # A folder of its own: sessions share one R process (and its tempdir()),
   # so a fixed name could mix one user's files into another user's record
   rec_dir <- tempfile("analysis_record_")
@@ -717,7 +727,7 @@ create_single_analysis_record <- function(output_path, result, settings,
     input_file <- original_file_name
     file.copy(original_file_path, file.path(rec_dir, input_file), overwrite = TRUE)
   } else {
-    input_file <- "manual_entry.csv"
+    input_file <- uploaded_name <- "manual_entry.csv"
     man_df <- data.frame(
       Time = suppressWarnings(as.numeric(as.character(time_vec))),
       Concentration = suppressWarnings(as.numeric(as.character(conc_vec)))
@@ -731,6 +741,8 @@ create_single_analysis_record <- function(output_path, result, settings,
   data_sha256 <- sha256_or_na(source_path)
   pipeline_sha256 <- .ship_pipeline(rec_dir)
   shipped_adnca <- .ship_adnca(rec_dir, if (has_file) adnca else NULL, source_path)
+
+  exclusions <- if (has_file) as_exclusions(settings$exclusions) else as_exclusions(NULL)
 
   # 1. Results Excel (friendly Parameter / Abbreviation / Value / Unit layout)
   tryCatch({
@@ -751,6 +763,7 @@ create_single_analysis_record <- function(output_path, result, settings,
     openxlsx::addWorksheet(wb, "NCA_Parameters")
     openxlsx::writeData(wb, 1, df)
     add_cdisc_code_sheet(wb, names(result), settings$admin_route, isTRUE(settings$is_steady_state))
+    .add_checks_and_exclusions(wb, checks, exclusions)
     openxlsx::saveWorkbook(wb, file.path(rec_dir, "results.xlsx"), overwrite = TRUE)
   }, error = function(e) warning("Could not create results.xlsx: ", e$message))
 
@@ -773,6 +786,7 @@ create_single_analysis_record <- function(output_path, result, settings,
       analysis_type   = "Single-Subject NCA",
       subject         = subject_label,
       input_file      = input_file,
+      uploaded_file_name = uploaded_name,
       data_source     = if (has_file) "uploaded_file" else "manual_entry",
       data_sha256     = data_sha256,
       pipeline_sha256 = pipeline_sha256,
@@ -793,7 +807,7 @@ create_single_analysis_record <- function(output_path, result, settings,
       lz_rules        = lz_rules(settings),
       mw              = if (is.null(settings$mw)) 0 else settings$mw,
       blq_rule        = if (has_file || lloq > 0) blq_rule else "none",
-      exclusions      = if (has_file) as_exclusions(settings$exclusions) else as_exclusions(NULL),
+      exclusions      = exclusions,
       lloq            = if (has_file || lloq > 0) lloq else 0,
       packages = list(
         NonCompart = tryCatch(as.character(packageVersion("NonCompart")), error = function(e) "?"),
@@ -839,7 +853,8 @@ create_single_analysis_record <- function(output_path, result, settings,
                                    data_sha256, blq_rule, lloq, analyst,
                                    study_name, 1, length(time_vec),
                                    "Single-Subject NCA", lz_overrides, reproduction = verdict,
-                                   data_source = if (has_file) data_source)
+                                   checks = checks, exclusions = exclusions,
+                                   data_source = if (has_file) data_source, uploaded_name = uploaded_name)
     writeLines(html, file.path(rec_dir, "analysis_summary.html"))
   }, error = function(e) warning("Could not create summary HTML: ", e$message))
 
@@ -853,7 +868,8 @@ create_single_analysis_record <- function(output_path, result, settings,
 
 #' Generate the figure-provenance HTML document for a Visualize-tab record
 generate_viz_html <- function(viz_settings, col_map, file_name, file_hash,
-                              analyst, study_name, n_subjects, n_obs, data_source = NULL) {
+                              analyst, study_name, n_subjects, n_obs, data_source = NULL,
+                              uploaded_name = file_name) {
   ver   <- tryCatch(get("APP_VERSION", envir = globalenv()), error = function(e) "?")
   r_ver <- tryCatch(R.version.string, error = function(e) "R")
   pkg_ver <- function(pkg) tryCatch(as.character(packageVersion(pkg)), error = function(e) "?")
@@ -898,6 +914,8 @@ NCA Assistant app. The SHA-256 hash verifies the data file is unchanged.</div>
 <h2>2. Data File</h2>
 <table>
 <tr><th>File name</th><td><code>', htmltools::htmlEscape(file_name), '</code>',
+  if (!identical(uploaded_name, file_name))
+    paste0(' (uploaded as <code>', htmltools::htmlEscape(uploaded_name), '</code>)') else '',
   if (identical(data_source, "example")) ' (bundled example dataset)' else '', '</td></tr>
 <tr><th>SHA-256 hash</th><td><span class="hash">', esc(file_hash), '</span></td></tr>
 </table>
@@ -957,7 +975,8 @@ create_viz_record <- function(output_path, plot_obj, viz_settings, col_map,
                               n_subjects = NA, n_obs = NA, read_args = NULL, adnca = NULL,
                               data_source = NULL) {
 
-  original_file_name <- basename(original_file_name)
+  uploaded_name <- basename(original_file_name)
+  original_file_name <- record_data_name(uploaded_name)
   rec_dir <- tempfile("figure_record_")
   if (dir.exists(rec_dir)) unlink(rec_dir, recursive = TRUE)
   dir.create(rec_dir, recursive = TRUE)
@@ -1004,6 +1023,7 @@ create_viz_record <- function(output_path, plot_obj, viz_settings, col_map,
       study_name     = study_name,
       analysis_type  = "Figure / Visualization",
       input_file     = original_file_name,
+      uploaded_file_name = uploaded_name,
       data_sha256    = file_hash,
       pipeline_sha256 = pipeline_sha256,
       read_args      = if (is.null(read_args)) list() else read_args,
@@ -1030,7 +1050,7 @@ create_viz_record <- function(output_path, plot_obj, viz_settings, col_map,
   # 4. Integrity manifest (source data, figure settings, figure, pipeline code)
   tryCatch({
     write_integrity_manifest(rec_dir, c(list(
-      "Source data"     = original_file_path,
+      "Source data"     = file.path(rec_dir, original_file_name),
       "Figure settings" = file.path(rec_dir, "figure_settings.json"),
       "Figure"          = file.path(rec_dir, paste0("figure.", fmt)),
       "Pipeline code"   = file.path(rec_dir, "nca_pipeline.R"),
@@ -1045,7 +1065,8 @@ create_viz_record <- function(output_path, plot_obj, viz_settings, col_map,
   # 5. Provenance HTML
   tryCatch({
     html <- generate_viz_html(viz_settings, col_map, original_file_name,
-                              file_hash, analyst, study_name, n_subjects, n_obs, data_source = data_source)
+                              file_hash, analyst, study_name, n_subjects, n_obs, data_source = data_source,
+                              uploaded_name = uploaded_name)
     writeLines(html, file.path(rec_dir, "figure_provenance.html"))
   }, error = function(e) warning("Could not create provenance HTML: ", e$message))
 
@@ -1338,6 +1359,21 @@ write_record_fallback <- function(raw, path, read_args = list()) {
   list()
 }
 
+#' Add the Checks and Exclusions sheets of a record to its workbook
+.add_checks_and_exclusions <- function(wb, checks, exclusions) {
+  if (!is.null(checks)) {
+    openxlsx::addWorksheet(wb, "Checks")
+    openxlsx::writeData(wb, "Checks", if (nrow(checks) > 0) checks else
+      data.frame(Source = "", Severity = "", Message = "No data quality findings and no notes from the analysis.",
+                 Detail = ""))
+  }
+  ex_sheet <- exclusion_sheet(exclusions)
+  if (!is.null(ex_sheet)) {
+    openxlsx::addWorksheet(wb, "Exclusions")
+    openxlsx::writeData(wb, "Exclusions", ex_sheet)
+  }
+}
+
 #' Copy the pipeline code into a record folder as nca_pipeline.R
 #' @return SHA-256 of the copy
 .ship_pipeline <- function(rec_dir) {
@@ -1563,7 +1599,8 @@ if (identical(eff_plot, "summary")) {
       ggplot2::geom_errorbar(ggplot2::aes(ymin = .lo, ymax = .hi), width = 0.40, linewidth = 0.95, alpha = 0.90) +
       ggplot2::geom_line(linewidth = 1.0) +
       ggplot2::geom_point(shape = 21, size = 2.0, stroke = 1.1, fill = "white") +
-      ggplot2::scale_color_manual(values = cols, name = "Treatment")
+      ggplot2::scale_color_manual(values = cols, name = "Treatment", guide = ggplot2::guide_legend(
+        override.aes = list(shape = 22, fill = cols, colour = cols, size = 4, linetype = 0)))
   } else {
     col1 <- palette_colours(1L, palette_name)[1]
     p <- ggplot2::ggplot(summ, ggplot2::aes(x = .time, y = .y))
@@ -1617,7 +1654,10 @@ if (identical(eff_plot, "summary")) {
 }
 
 p <- p + ggplot2::labs(x = x_lab, y = y_label,
-                       title = if (nzchar(title_txt)) title_txt else NULL)
+                       title = if (nzchar(title_txt)) title_txt else NULL,
+                       caption = if (!identical(eff_plot, "summary")) NULL else
+                         if (identical(summary_st, "geomean")) "Error bars: geometric mean \u00d7\u00f7 geometric SD" else
+                           "Error bars: mean \u00b1 SD")
 if (identical(y_scale, "log")) p <- p + ggplot2::scale_y_log10()
 if (!is.na(x_tick_val) && x_tick_val > 0 && is.finite(max_t_plot)) {
   p <- p + ggplot2::scale_x_continuous(breaks = seq(0, ceiling(max_t_plot / x_tick_val) * x_tick_val, by = x_tick_val))

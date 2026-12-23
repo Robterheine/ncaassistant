@@ -213,7 +213,7 @@ data_upload_server <- function(id, shared) {
     # File type detection
     file_ext <- reactive({
       req(src())
-      tools::file_ext(src()$name)
+      tolower(tools::file_ext(src()$name))
     })
     
     output$is_csv <- reactive({ file_ext() %in% c("csv", "txt", "tsv") })

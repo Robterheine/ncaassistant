@@ -961,7 +961,9 @@ data_guide_ui <- function() {
           tags$h6(class = "fw-bold text-danger", "10. A crossover without a Period column"),
           tags$p(class = "small",
                  "A column named Visit or Occasion is not recognised as the period, so map it on the Upload ",
-                 "page. Without a Period column a crossover gets no bioequivalence verdict.")
+                 "page. Without a Period column a crossover gets no bioequivalence verdict. ",
+                 "The Parallel groups design is refused when a subject ID has data for both treatments, and a blank ",
+                 "Period, Treatment or Sequence cell stops the analysis until it is filled in.")
         ),
         tags$div(
           class = "border-start border-4 border-danger ps-3 mb-4",

@@ -1,5 +1,5 @@
 # ============================================================================
-# Non-Compartmental Analysis Assistant v2.0.1
+# Non-Compartmental Analysis Assistant v2.1.0
 # ============================================================================
 # Radboud Applied Pharmacometrics, Radboudumc, Nijmegen
 # Designed by Rob ter Heine
@@ -21,7 +21,7 @@
 #   6. Bioequivalence Testing
 # ============================================================================
 
-APP_VERSION <- "2.0.1"
+APP_VERSION <- "2.1.0"
 APP_NAME    <- "Non-Compartmental Analysis Assistant"
 
 # Mirror APP_VERSION into the global environment. When RStudio runs a single-file
@@ -107,6 +107,8 @@ pharma_theme <- bs_theme(
 
 # --- UI ----------------------------------------------------------------------
 ui <- page_fluid(
+  title = "NCA Assistant",
+  lang  = "en",
   theme = pharma_theme,
   tags$head(tags$link(rel = "stylesheet", href = "fonts/source-sans-pro/font.css"),
             tags$link(rel = "stylesheet", href = "fonts/fira-code/font.css"),
@@ -155,7 +157,7 @@ ui <- page_fluid(
           icon("circle-info", class = "me-1"), "About"
         ),
         tags$a(
-          href = "NCA_Assistant_User_Manual_v2.0.pdf",
+          href = "NCA_Assistant_User_Manual_v2.1.pdf",
           target = "_blank",
           class = "btn btn-outline-light btn-sm ms-2",
           style = "font-size: 0.7rem; padding: 2px 8px;",
@@ -929,8 +931,48 @@ server <- function(input, output, session) {
           
           tags$div(
             class = "border-start border-3 border-primary ps-3 mb-3",
-            tags$h6(class = "fw-bold mb-1", "v2.0.1",
+            tags$h6(class = "fw-bold mb-1", "v2.1.0",
                     tags$span(class = "badge bg-primary ms-2", "current")),
+            tags$p(class = "text-muted mb-1", "December 2026"),
+            tags$p(class = "mb-1", tags$strong("Results can differ from v2.0.1"),
+                   paste0(" in three cases. A bioequivalence run that used to give a verdict is refused when a subject ID ",
+                          "has data for both treatments under Parallel groups, for example a crossover without its Period ",
+                          "column, when a Period, Treatment or Sequence cell is blank, and under FDA RSABE when a sequence label ",
+                          "does not fit the treatments received. The dose-proportionality table uses a random subject ",
+                          "effect when subjects have several profiles, which can narrow the interval and change its ",
+                          "assessment. AUC\u03C4, and the values calculated from it, no longer depend on the BLQ rule when values ",
+                          "below the LLOQ follow the last measurable concentration before the end of the interval. All other ",
+                          "results are unchanged.")),
+            tags$ul(class = "mb-0",
+              tags$li(tags$strong("Bioequivalence: "),
+                      paste0("the results say when the treatments were given in different doses, with the median dose of each, ",
+                             "and name the subjects whose sequence label does not fit their treatments. The data quality check ",
+                             "warns about a crossover without a Period column")),
+              tags$li(tags$strong("Analysis Records: "),
+                      paste0("the record of one subject shows its exclusions and checks in the summary and in results.xlsx, as ",
+                             "the batch record already did. A data file named like a file of the record is stored as ",
+                             "source_data_<name>, so neither overwrites the other. The figure script writes the same ",
+                             "caption as the app. Record settings have schema version 1.5.0; older records still reproduce ",
+                             "with the script they contain")),
+              tags$li(tags$strong("Controlled mode: "),
+                      paste0("the audit trail is read inside the database, so sign-in, signatures and the Records page stay ",
+                             "fast with thousands of entries")),
+              tags$li(tags$strong("Dose panel: "),
+                      paste0("lists the dose of every profile. It showed only the highest dose of each subject")),
+              tags$li(tags$strong("Statistical Methods: "),
+                      paste0("states the type I error of EMA ABEL near a CV of 30% and when the fixed-effects and mixed-effects ",
+                             "models give different intervals")),
+              tags$li(tags$strong("Small fixes: "),
+                      paste0("file extensions in capitals (.CSV, .XLSX) are accepted, the page has a title and a language for ",
+                             "screen readers, and a file with only zero concentrations no longer gets a message about very ",
+                             "high values")),
+              tags$li("Validation: 690 automated and 82 manual tests (was 676 and 82), with a new section of 14 tests (AUD3-01 to AUD3-14)")
+            )
+          ),
+
+          tags$div(
+            class = "border-start border-3 border-secondary ps-3 mb-3",
+            tags$h6(class = "fw-bold mb-1", "v2.0.1"),
             tags$p(class = "text-muted mb-1", "December 2026"),
             tags$p(class = "mb-1", tags$strong("Results do not change from v2.0.0.")),
             tags$ul(class = "mb-0",

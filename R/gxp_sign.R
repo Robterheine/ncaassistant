@@ -57,9 +57,10 @@ gxp_records <- function(tr = audit_read(), store = tryCatch(gxp_store_read(), er
     n <- if (!is.null(store)) store$credentials$name[match(u, store$credentials$user)] else NA
     ifelse(is.na(n), u, n)
   }
+  signed <- tr[tr$event == "record_signed", ]
   det <- lapply(cr$details, jsonlite::fromJSON)
   rows <- lapply(seq_len(nrow(cr)), function(i) {
-    sg <- tr[tr$event == "record_signed" & tr$sha256 %in% cr$sha256[i], ]
+    sg <- signed[signed$sha256 %in% cr$sha256[i], ]
     d <- det[[i]]
     rev <- if (nrow(sg) > 0) sg[nrow(sg), ] else NULL
     meaning <- if (!is.null(rev)) jsonlite::fromJSON(rev$details)$meaning else NA_character_
